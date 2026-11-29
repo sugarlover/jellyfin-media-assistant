@@ -41,9 +41,13 @@ def test_common_queue_boundary_never_maps_audio_track_to_episode() -> None:
 
 
 def test_native_orchestrator_uses_common_queue_add_boundary() -> None:
-    source = inspect.getsource(orchestration.async_media_orchestrator)
+    # F4: the play/add tail was extracted into the shared helper; the
+    # orchestrator routes through it. The structural guard now pins the
+    # helper, which still uses the common ``async_queue_add_item`` boundary
+    # and never leaks episode fields on the add branch.
+    source = inspect.getsource(orchestration._async_execute_playback_plan)
     assert "async_queue_add_item(" in source
-    assert "index_number" not in source[source.index("if requested_operation == \"add\""):source.index("session = await async_prepare_play_session")]
+    assert "index_number" not in source[source.index('if operation == "add"'):source.index("async_prepare_play_session(")]
 
 
 def test_pending_selection_play_starts_fresh_queue_add_appends_only() -> None:
@@ -52,12 +56,18 @@ def test_pending_selection_play_starts_fresh_queue_add_appends_only() -> None:
     # confirmation starts a FRESH queue (clear, then add, then play); an
     # *add* confirmation only APPENDS to the existing queue (no clear).  No
     # playback or queue mutation happens until the user selects.
-    source = inspect.getsource(orchestration.async_play_pending_media)
+    #
+    # F4: the clear/prepare/add/play tail moved into the shared helper; the
+    # structural ordering guard now pins that helper, where the play path
+    # clears before playing and the add branch (entered by operation) never
+    # reaches the clear.
+    source = inspect.getsource(orchestration._async_execute_playback_plan)
 
     # The spoken operation is carried from the pending store and only
     # play/add are honored (anything else falls back to play).
-    assert 'pending.get("operation")' in source
-    assert 'pending_operation not in {"play", "add"}' in source
+    pending_source = inspect.getsource(orchestration.async_play_pending_media)
+    assert 'pending.get("operation")' in pending_source
+    assert 'pending_operation not in {"play", "add"}' in pending_source
 
     # A *play* confirmation clears the queue (fresh start) before adding and
     # playing the selected item.
@@ -66,10 +76,10 @@ def test_pending_selection_play_starts_fresh_queue_add_appends_only() -> None:
     # An *add* confirmation is the queue-append-only path: it is entered
     # before the clear/prepare/play tail and returns from it, so it never
     # starts a fresh queue.
-    add_branch = source.index('if pending_operation == "add":')
+    add_branch = source.index('if operation == "add":')
     assert add_branch < source.index("SERVICE_QUEUE_CLEAR")
     assert add_branch < source.index("async_play_item(")
 
     # The pending selection is released only after the selection is resolved
     # (i.e. no mutation before selection).
-    assert source.count("runtime.pending_selection = None") >= 2
+    assert pending_source.count("runtime.pending_selection = None") >= 2

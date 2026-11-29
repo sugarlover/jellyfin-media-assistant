@@ -283,6 +283,17 @@ def _album_track_item(raw: Mapping[str, Any], *, album_name: str, album_artist_n
     }
 
 
+class AlbumLookupError(LookupError):
+    """Structured marker for a failed album track lookup (HTTP error).
+
+    Subclass of ``LookupError`` so existing ``except LookupError`` callers
+    continue to work, while callers that need to distinguish a transport
+    failure (``album_lookup_failed``) from an empty catalog (``album_empty``)
+    can catch :class:`AlbumLookupError` specifically instead of substring-
+    matching the message text.
+    """
+
+
 async def _build_album_track_plan(
     hass: Any,
     runtime: JellyfinAssistRuntime,
@@ -297,7 +308,10 @@ async def _build_album_track_plan(
     Shared by the resolver's search-backed musicalbum arm and its by-ID
     entry point so both paths build an identical, ordered track plan (the
     catalog response is already sorted by ``ParentIndexNumber,IndexNumber``).
-    Raises ``LookupError`` when the lookup fails or the album has no tracks.
+    Raises :class:`AlbumLookupError` when the transport lookup fails, and
+    plain ``LookupError`` when the album is resolvable but has no playable
+    tracks. Callers preserve the ``album_lookup_failed`` vs ``album_empty``
+    distinction by catching :class:`AlbumLookupError` specifically.
     """
     response = await _action(
         hass,
@@ -309,7 +323,9 @@ async def _build_album_track_plan(
     status = int(response.get("status", 0) or 0)
     album_items = _raw_items(response)
     if status != 200:
-        raise LookupError(f"Album track lookup for {album_id} failed with status {status}")
+        raise AlbumLookupError(
+            f"Album track lookup for {album_id} failed with status {status}"
+        )
     if not album_items:
         raise LookupError(f"Album {album_id} has no playable tracks")
     return [
@@ -709,6 +725,50 @@ async def async_resolve_media_intent(
         }
         selected_name = _text(selected.get("name")) or _text(query)
         album_artist = _text(selected.get("album_artist"))
+        try:
+            plan = await _build_album_track_plan(
+                hass,
+                runtime,
+                album_id=explicit_album_id,
+                album_name=selected_name,
+                album_artist_name=album_artist,
+                context=context,
+            )
+        except AlbumLookupError as exc:
+            message = (
+                f"I found {selected_name}, but I could not retrieve its tracks from Jellyfin."
+            )
+            return _base_result(
+                success=False,
+                status="album_lookup_failed",
+                operation="resolve",
+                intent="MusicAlbum",
+                query=_text(selected_name),
+                message=message,
+                jellyfin_id=explicit_album_id,
+                item=selected,
+                items=[selected],
+                media_type="MusicAlbum",
+            )
+        except LookupError as exc:
+            message = (
+                f"I found {selected_name}, but it has no playable tracks in Jellyfin."
+            )
+            return _base_result(
+                success=False,
+                status="album_empty",
+                operation="resolve",
+                intent="MusicAlbum",
+                query=_text(selected_name),
+                message=message,
+                jellyfin_id=explicit_album_id,
+                item=selected,
+                items=[selected],
+                media_type="MusicAlbum",
+            )
+        # Reset album tracking only AFTER the plan is validated (F1): a failed
+        # or empty lookup must not wipe completion progress. Matches the
+        # search-arm ordering in the musicalbum arm below.
         album_store = runtime.album_tracking_store
         if reset_album_tracking and album_store is not None and runtime.user_id:
             try:
@@ -719,34 +779,6 @@ async def async_resolve_media_intent(
                     explicit_album_id,
                     exc_info=True,
                 )
-        try:
-            plan = await _build_album_track_plan(
-                hass,
-                runtime,
-                album_id=explicit_album_id,
-                album_name=selected_name,
-                album_artist_name=album_artist,
-                context=context,
-            )
-        except LookupError as exc:
-            lookup_failed = "Album track lookup failed" in str(exc)
-            message = (
-                f"I found {selected_name}, but I could not retrieve its tracks from Jellyfin."
-                if lookup_failed
-                else f"I found {selected_name}, but it has no playable tracks in Jellyfin."
-            )
-            return _base_result(
-                success=False,
-                status="album_lookup_failed" if lookup_failed else "album_empty",
-                operation="resolve",
-                intent="MusicAlbum",
-                query=_text(selected_name),
-                message=message,
-                jellyfin_id=explicit_album_id,
-                item=selected,
-                items=[selected],
-                media_type="MusicAlbum",
-            )
         suffix = f" by {album_artist}" if album_artist else ""
         plural = "s" if len(plan) != 1 else ""
         message = f"Found {selected_name}{suffix}. The album contains {len(plan)} track{plural}."
@@ -1114,16 +1146,29 @@ async def async_resolve_media_intent(
                 album_artist_name=album_artist,
                 context=context,
             )
-        except LookupError as exc:
-            lookup_failed = "Album track lookup failed" in str(exc)
+        except AlbumLookupError as exc:
             message = (
                 f"I found {selected_name}, but I could not retrieve its tracks from Jellyfin."
-                if lookup_failed
-                else f"I found {selected_name}, but it has no playable tracks in Jellyfin."
             )
             return _base_result(
                 success=False,
-                status="album_lookup_failed" if lookup_failed else "album_empty",
+                status="album_lookup_failed",
+                operation="resolve",
+                intent="MusicAlbum",
+                query=query,
+                message=message,
+                jellyfin_id=selected_id,
+                item=selected,
+                items=search_items,
+                media_type="MusicAlbum",
+            )
+        except LookupError as exc:
+            message = (
+                f"I found {selected_name}, but it has no playable tracks in Jellyfin."
+            )
+            return _base_result(
+                success=False,
+                status="album_empty",
                 operation="resolve",
                 intent="MusicAlbum",
                 query=query,
@@ -1356,6 +1401,198 @@ def _added_description(resolver: Mapping[str, Any], playback_plan: Sequence[Mapp
         season = resolver.get("season") or playback_plan[0].get("season") or 1
         return f"Season {season} of {series_name}"
     return f"{len(playback_plan)} items"
+
+
+async def _async_execute_playback_plan(
+    hass: Any,
+    runtime: JellyfinAssistRuntime,
+    resolver: Mapping[str, Any],
+    playback_plan: Sequence[Mapping[str, Any]],
+    *,
+    operation: str,
+    media_player: str,
+    media_player_name: str,
+    context: Any = None,
+    start_position_ticks: int | None = None,
+) -> dict[str, Any]:
+    """Execute a resolved playback plan: add, prepare, clear, queue, play.
+
+    Shared tail for :func:`async_media_orchestrator` and the pending
+    Musicalbum arm: both build a resolver-shaped mapping plus a normalized
+    playback plan here and route the queue/prepare/clear/add/play sequence
+    through the same code path (F4). ``operation`` selects the add-only
+    path (no clear, no playback) or the play path (clear, per-item add,
+    ``async_play_item`` on the first item).
+    """
+    query = resolver.get("query")
+    timer = _StageTimer()
+
+    if operation == "add":
+        add_results: list[dict[str, Any]] = []
+        for item in playback_plan:
+            add_result = await async_queue_add_item(
+                hass,
+                runtime,
+                item=item,
+                media_player=media_player,
+            )
+            add_results.append(add_result)
+            if not add_result.get("success", False):
+                message = (
+                    f"I found {_text(item.get('name')) or 'the requested media'}, but I could not add it "
+                    f"to the queue for {media_player_name}."
+                )
+                return _base_result(
+                    success=False,
+                    status="queue_add_failed",
+                    operation="add",
+                    intent=resolver.get("intent"),
+                    query=query,
+                    message=message,
+                    jellyfin_id=item.get("id"),
+                    item=item,
+                    items=resolver.get("items", []),
+                    playback_plan=playback_plan,
+                    media_player=media_player,
+                    add_results=add_results,
+                )
+        description = _clean_message(_added_description(resolver, playback_plan, _text(query)))
+        message = f"Added {description} to the queue for {media_player_name}."
+        one_item = playback_plan[0] if len(playback_plan) == 1 else None
+        timer.log("playback_strategy")
+        timer.log("response_build")
+        return _base_result(
+            success=True,
+            status="added",
+            operation="add",
+            intent=resolver.get("intent"),
+            query=query,
+            message=message,
+            jellyfin_id=one_item.get("id") if one_item else None,
+            item=one_item,
+            items=resolver.get("items", []),
+            playback_plan=playback_plan,
+            media_player=media_player,
+            media_player_name=media_player_name,
+            add_results=add_results,
+        )
+
+    session = await async_prepare_play_session(hass, runtime, media_player=media_player)
+    if not session.get("success", False):
+        message = f"I resolved the media request, but I could not reset the repeat settings for {media_player_name}."
+        timer.log("response_build")
+        return _base_result(
+            success=False,
+            status="repeat_reset_failed",
+            operation="play",
+            intent=resolver.get("intent"),
+            query=query,
+            message=message,
+            jellyfin_id=resolver.get("jellyfin_id"),
+            item=resolver.get("item"),
+            items=resolver.get("items", []),
+            playback_plan=playback_plan,
+            media_player=media_player,
+            repeat_reset_response=session,
+        )
+
+    clear_response = await _action(
+        hass,
+        runtime,
+        SERVICE_QUEUE_CLEAR,
+        {"media_player": media_player},
+        context=context,
+    )
+    if int(clear_response.get("status", 0) or 0) != 200:
+        message = "I resolved the media request, but I could not clear the media queue."
+        timer.log("response_build")
+        return _base_result(
+            success=False,
+            status="queue_clear_failed",
+            operation="play",
+            intent=resolver.get("intent"),
+            query=query,
+            message=message,
+            jellyfin_id=resolver.get("jellyfin_id"),
+            item=resolver.get("item"),
+            items=resolver.get("items", []),
+            playback_plan=playback_plan,
+            media_player=media_player,
+            queue_response=clear_response,
+        )
+
+    last_queue_response: dict[str, Any] = clear_response
+    for item in playback_plan:
+        item_type = _text(item.get("type"))
+        queue_response = await _action(
+            hass,
+            runtime,
+            SERVICE_QUEUE_ADD,
+            {
+                "media_player": media_player,
+                "id": _text(item.get("id")),
+                "name": _text(item.get("name")),
+                "type": item_type,
+                "artist": _text(item.get("artist_name")) or _text(item.get("album_artist")) or _text(item.get("artist")),
+                "album": _text(item.get("album")),
+                "series": _text(item.get("series_name")) or _text(item.get("series")),
+                "season": "" if item_type == "Audio" else item.get("season_name") or item.get("season") or "",
+                "episode": "" if item_type == "Audio" else item.get("index_number") if item.get("index_number") is not None else item.get("episode") or "",
+            },
+            context=context,
+        )
+        last_queue_response = queue_response
+        if int(queue_response.get("status", 0) or 0) != 200:
+            message = f"I resolved the media request, but I could not add {_text(item.get('name')) or 'an item'} to the media queue."
+            timer.log("response_build")
+            return _base_result(
+                success=False,
+                status="queue_add_failed",
+                operation="play",
+                intent=resolver.get("intent"),
+                query=query,
+                message=message,
+                jellyfin_id=item.get("id"),
+                item=item,
+                items=resolver.get("items", []),
+                playback_plan=playback_plan,
+                media_player=media_player,
+                queue_response=queue_response,
+            )
+
+    first_item = playback_plan[0]
+    timer.log("playback_strategy")
+    playback = await async_play_item(
+        hass,
+        runtime,
+        item=first_item,
+        media_player=media_player,
+        start_position_ticks=start_position_ticks,
+    )
+    success = bool(playback.get("success", False))
+    description = _clean_message(_play_description(resolver, first_item, _text(query)))
+    message = (
+        f"Playing {description} on {media_player_name}."
+        if success
+        else f"Queued {len(playback_plan)} item{'s' if len(playback_plan) != 1 else ''}, but playback failed."
+    )
+    timer.log("response_build")
+    return _base_result(
+        success=success,
+        status="playing" if success else "playback_failed",
+        operation="play",
+        intent=resolver.get("intent"),
+        query=query,
+        message=message,
+        jellyfin_id=first_item.get("id"),
+        item=first_item,
+        items=resolver.get("items", []),
+        playback_plan=playback_plan,
+        media_player=media_player,
+        media_player_name=media_player_name,
+        queue_response=last_queue_response,
+        playback_response=playback,
+    )
 
 
 async def async_media_orchestrator(
@@ -1640,158 +1877,16 @@ async def async_media_orchestrator(
     playback_plan = await _normalize_playback_plan(runtime, raw_plan)
     timer.log("resolve")
 
-    if requested_operation == "add":
-        add_results: list[dict[str, Any]] = []
-        for item in playback_plan:
-            add_result = await async_queue_add_item(
-                hass,
-                runtime,
-                item=item,
-                media_player=resolved_player,
-            )
-            add_results.append(add_result)
-            if not add_result.get("success", False):
-                message = (
-                    f"I found {_text(item.get('name')) or 'the requested media'}, but I could not add it "
-                    f"to the queue for {_state_friendly_name(hass, resolved_player)}."
-                )
-                return _base_result(
-                    success=False,
-                    status="queue_add_failed",
-                    operation="add",
-                    intent=resolver.get("intent"),
-                    query=resolver.get("query"),
-                    message=message,
-                    jellyfin_id=item.get("id"),
-                    item=item,
-                    items=resolver.get("items", []),
-                    playback_plan=playback_plan,
-                    media_player=resolved_player,
-                    add_results=add_results,
-                )
-        description = _clean_message(_added_description(resolver, playback_plan, query))
-        message = f"Added {description} to the queue for {resolved_player_name}."
-        one_item = playback_plan[0] if len(playback_plan) == 1 else None
-        return _base_result(
-            success=True,
-            status="added",
-            operation="add",
-            intent=resolver.get("intent"),
-            query=resolver.get("query"),
-            message=message,
-            jellyfin_id=one_item.get("id") if one_item else None,
-            item=one_item,
-            items=resolver.get("items", []),
-            playback_plan=playback_plan,
-            media_player=resolved_player,
-            media_player_name=resolved_player_name,
-            add_results=add_results,
-        )
-
-    session = await async_prepare_play_session(hass, runtime, media_player=resolved_player)
-    if not session.get("success", False):
-        message = f"I resolved the media request, but I could not reset the repeat settings for {resolved_player_name}."
-        return _base_result(
-            success=False,
-            status="repeat_reset_failed",
-            operation="play",
-            intent=resolver.get("intent"),
-            query=resolver.get("query"),
-            message=message,
-            jellyfin_id=resolver.get("jellyfin_id"),
-            item=resolver.get("item"),
-            items=resolver.get("items", []),
-            playback_plan=playback_plan,
-            media_player=resolved_player,
-            repeat_reset_response=session,
-        )
-
-    clear_response = await _action(
+    return await _async_execute_playback_plan(
         hass,
         runtime,
-        SERVICE_QUEUE_CLEAR,
-        {"media_player": resolved_player},
-        context=context,
-    )
-    if int(clear_response.get("status", 0) or 0) != 200:
-        message = "I resolved the media request, but I could not clear the media queue."
-        return _base_result(
-            success=False,
-            status="queue_clear_failed",
-            operation="play",
-            intent=resolver.get("intent"),
-            query=resolver.get("query"),
-            message=message,
-            jellyfin_id=resolver.get("jellyfin_id"),
-            item=resolver.get("item"),
-            items=resolver.get("items", []),
-            playback_plan=playback_plan,
-            media_player=resolved_player,
-            queue_response=clear_response,
-        )
-
-    last_queue_response: dict[str, Any] = clear_response
-    for item in playback_plan:
-        item_type = _text(item.get("type"))
-        queue_response = await _action(
-            hass,
-            runtime,
-            SERVICE_QUEUE_ADD,
-            {
-                "media_player": resolved_player,
-                "id": _text(item.get("id")),
-                "name": _text(item.get("name")),
-                "type": item_type,
-                "artist": _text(item.get("artist_name")) or _text(item.get("album_artist")) or _text(item.get("artist")),
-                "album": _text(item.get("album")),
-                "series": _text(item.get("series_name")) or _text(item.get("series")),
-                "season": "" if item_type == "Audio" else item.get("season_name") or item.get("season") or "",
-                "episode": "" if item_type == "Audio" else item.get("index_number") if item.get("index_number") is not None else item.get("episode") or "",
-            },
-            context=context,
-        )
-        last_queue_response = queue_response
-        if int(queue_response.get("status", 0) or 0) != 200:
-            message = f"I resolved the media request, but I could not add {_text(item.get('name')) or 'an item'} to the media queue."
-            return _base_result(
-                success=False,
-                status="queue_add_failed",
-                operation="play",
-                intent=resolver.get("intent"),
-                query=resolver.get("query"),
-                message=message,
-                jellyfin_id=item.get("id"),
-                item=item,
-                items=resolver.get("items", []),
-                playback_plan=playback_plan,
-                media_player=resolved_player,
-                queue_response=queue_response,
-            )
-
-    first_item = playback_plan[0]
-    playback = await async_play_item(hass, runtime, item=first_item, media_player=resolved_player, start_position_ticks=start_position_ticks)
-    success = bool(playback.get("success", False))
-    description = _clean_message(_play_description(resolver, first_item, query))
-    message = (
-        f"Playing {description} on {resolved_player_name}."
-        if success
-        else f"Queued {len(playback_plan)} item{'s' if len(playback_plan) != 1 else ''}, but playback failed."
-    )
-    return _base_result(
-        success=success,
-        status="playing" if success else "playback_failed",
-        operation="play",
-        intent=resolver.get("intent"),
-        query=resolver.get("query"),
-        message=message,
-        jellyfin_id=first_item.get("id"),
-        item=first_item,
-        items=resolver.get("items", []),
-        playback_plan=playback_plan,
+        resolver,
+        playback_plan,
+        operation=requested_operation,
         media_player=resolved_player,
         media_player_name=resolved_player_name,
-        queue_response=last_queue_response,
-        playback_response=playback,
+        context=context,
+        start_position_ticks=start_position_ticks,
     )
 
 
@@ -1945,8 +2040,12 @@ async def async_play_pending_media(
             context=context,
         )
         if not resolver.get("success", False):
-            resolver.setdefault("operation", pending_operation)
-            resolver.setdefault("media_player", pending_player)
+            # F3: explicit assignment, not setdefault. The resolver's
+            # ``_base_result`` already sets ``operation="resolve"`` and
+            # ``media_player=None``; overwriting both here carries the
+            # pending context into the returned result.
+            resolver["operation"] = pending_operation
+            resolver["media_player"] = pending_player
             result = dict(resolver)
             if pending_query:
                 result["query"] = pending_query
@@ -1974,172 +2073,19 @@ async def async_play_pending_media(
             return result
         playback_plan = await _normalize_playback_plan(runtime, raw_plan)
         pending_player_name = _state_friendly_name(hass, pending_player)
-        if pending_operation == "add":
-            add_results: list[dict[str, Any]] = []
-            for plan_item in playback_plan:
-                add_result = await async_queue_add_item(
-                    hass,
-                    runtime,
-                    item=plan_item,
-                    media_player=pending_player,
-                )
-                add_results.append(add_result)
-                if not add_result.get("success", False):
-                    result = _base_result(
-                        success=False,
-                        status="queue_add_failed",
-                        operation="add",
-                        intent="MusicAlbum",
-                        query=selected_name,
-                        message=(
-                            f"I found {_text(plan_item.get('name')) or 'the requested media'}, but I could not add it "
-                            f"to the queue for {pending_player_name}."
-                        ),
-                        jellyfin_id=plan_item.get("id"),
-                        item=plan_item,
-                        items=resolver.get("items", []),
-                        playback_plan=playback_plan,
-                        media_player=pending_player,
-                        add_results=add_results,
-                    )
-                    if pending_query:
-                        result["query"] = pending_query
-                    if pending_intent:
-                        result["intent"] = pending_intent
-                    return result
-            description = _clean_message(_added_description(resolver, playback_plan, selected_name))
-            message = f"Added {description} to the queue for {pending_player_name}."
-            one_item = playback_plan[0] if len(playback_plan) == 1 else None
-            result = _base_result(
-                success=True,
-                status="added",
-                operation="add",
-                intent="MusicAlbum",
-                query=selected_name,
-                message=message,
-                jellyfin_id=one_item.get("id") if one_item else None,
-                item=one_item,
-                items=resolver.get("items", []),
-                playback_plan=playback_plan,
-                media_player=pending_player,
-                media_player_name=pending_player_name,
-                add_results=add_results,
-            )
-        else:
-            session = await async_prepare_play_session(hass, runtime, media_player=pending_player)
-            if not session.get("success", False):
-                result = _base_result(
-                    success=False,
-                    status="repeat_reset_failed",
-                    operation="play",
-                    intent="MusicAlbum",
-                    query=selected_name,
-                    message=f"I resolved the media request, but I could not reset the repeat settings for {pending_player_name}.",
-                    jellyfin_id=resolver.get("jellyfin_id"),
-                    item=resolver.get("item"),
-                    items=resolver.get("items", []),
-                    playback_plan=playback_plan,
-                    media_player=pending_player,
-                    repeat_reset_response=session,
-                )
-                if pending_query:
-                    result["query"] = pending_query
-                if pending_intent:
-                    result["intent"] = pending_intent
-                return result
-            clear_response = await _action(
-                hass,
-                runtime,
-                SERVICE_QUEUE_CLEAR,
-                {"media_player": pending_player},
-                context=context,
-            )
-            if int(clear_response.get("status", 0) or 0) != 200:
-                result = _base_result(
-                    success=False,
-                    status="queue_clear_failed",
-                    operation="play",
-                    intent="MusicAlbum",
-                    query=selected_name,
-                    message="I resolved the media request, but I could not clear the media queue.",
-                    jellyfin_id=resolver.get("jellyfin_id"),
-                    item=resolver.get("item"),
-                    items=resolver.get("items", []),
-                    playback_plan=playback_plan,
-                    media_player=pending_player,
-                    queue_response=clear_response,
-                )
-                if pending_query:
-                    result["query"] = pending_query
-                if pending_intent:
-                    result["intent"] = pending_intent
-                return result
-            last_queue_response: dict[str, Any] = clear_response
-            for plan_item in playback_plan:
-                item_type = _text(plan_item.get("type"))
-                queue_response = await _action(
-                    hass,
-                    runtime,
-                    SERVICE_QUEUE_ADD,
-                    {
-                        "media_player": pending_player,
-                        "id": _text(plan_item.get("id")),
-                        "name": _text(plan_item.get("name")),
-                        "type": item_type,
-                        "artist": _text(plan_item.get("artist_name")) or _text(plan_item.get("album_artist")) or _text(plan_item.get("artist")),
-                        "album": _text(plan_item.get("album")),
-                        "series": _text(plan_item.get("series_name")) or _text(plan_item.get("series")),
-                        "season": "" if item_type == "Audio" else plan_item.get("season_name") or plan_item.get("season") or "",
-                        "episode": "" if item_type == "Audio" else plan_item.get("index_number") if plan_item.get("index_number") is not None else plan_item.get("episode") or "",
-                    },
-                    context=context,
-                )
-                last_queue_response = queue_response
-                if int(queue_response.get("status", 0) or 0) != 200:
-                    result = _base_result(
-                        success=False,
-                        status="queue_add_failed",
-                        operation="play",
-                        intent="MusicAlbum",
-                        query=selected_name,
-                        message=f"I resolved the media request, but I could not add {_text(plan_item.get('name')) or 'an item'} to the media queue.",
-                        jellyfin_id=plan_item.get("id"),
-                        item=plan_item,
-                        items=resolver.get("items", []),
-                        playback_plan=playback_plan,
-                        media_player=pending_player,
-                        queue_response=queue_response,
-                    )
-                    if pending_query:
-                        result["query"] = pending_query
-                    if pending_intent:
-                        result["intent"] = pending_intent
-                    return result
-            first_item = playback_plan[0]
-            playback = await async_play_item(hass, runtime, item=first_item, media_player=pending_player)
-            success = bool(playback.get("success", False))
-            description = _clean_message(_play_description(resolver, first_item, selected_name))
-            message = (
-                f"Playing {description} on {pending_player_name}."
-                if success
-                else f"Queued {len(playback_plan)} item{'s' if len(playback_plan) != 1 else ''}, but playback failed."
-            )
-            result = _base_result(
-                success=success,
-                status="playing" if success else "playback_failed",
-                operation="play",
-                intent="MusicAlbum",
-                query=selected_name,
-                message=message,
-                jellyfin_id=first_item.get("id"),
-                item=first_item,
-                items=resolver.get("items", []),
-                playback_plan=playback_plan,
-                media_player=pending_player,
-                media_player_name=pending_player_name,
-                queue_response=last_queue_response,
-                playback_response=playback,
-            )
+        # F4: route the add/play tail through the shared helper so the
+        # pending arm and the orchestrator share one queue/prepare/clear/
+        # add/play implementation.
+        result = await _async_execute_playback_plan(
+            hass,
+            runtime,
+            resolver,
+            playback_plan,
+            operation=pending_operation,
+            media_player=pending_player,
+            media_player_name=pending_player_name,
+            context=context,
+        )
         if pending_query:
             result["query"] = pending_query
         if pending_intent:

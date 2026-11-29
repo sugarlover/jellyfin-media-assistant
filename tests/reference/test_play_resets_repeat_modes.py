@@ -21,7 +21,10 @@ def test_native_play_session_helper_disables_both_repeat_modes_idempotently() ->
 
 
 def test_native_orchestrator_prepares_session_before_clearing_queue() -> None:
-    source = inspect.getsource(orchestration.async_media_orchestrator)
+    # F4: the play tail moved into the shared helper; the orchestrator
+    # routes through it. The structural guard now pins the helper, where
+    # the repeat state is prepared before the queue is cleared.
+    source = inspect.getsource(orchestration._async_execute_playback_plan)
 
     assert source.index("async_prepare_play_session(") < source.index("SERVICE_QUEUE_CLEAR")
     assert 'status="repeat_reset_failed"' in source

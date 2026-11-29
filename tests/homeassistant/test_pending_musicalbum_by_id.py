@@ -364,3 +364,351 @@ class TestPendingMusicAlbumSelectedIdPropagation:
         assert result["success"] is True
         # The exact selected_id was propagated to GET_ALBUM_TRACKS.
         assert captured["album_id"] == _ALBUM_B_ID
+
+
+# ---------------------------------------------------------------------------
+# F6 — 8-scenario failure-mode matrix
+# ---------------------------------------------------------------------------
+# Each scenario drives a distinct album-by-ID failure branch and asserts the
+# ACTUAL queue/playback service calls AND the album-tracking store state,
+# not merely the returned plan.  These are real guards: each one is RED on
+# pre-fix code (see the finding it protects, noted per-test).
+
+
+class _RecordingAction:
+    """``_action`` fake that records every service call and can be told to
+    fail a specific service.  Lets the matrix assert on the real call
+    sequence (queue add / clear / prepare / play) rather than the plan."""
+
+    def __init__(self, play: Any, album_tracks: Any, *, track_status: int = 200, fail_service: str | None = None, fail_status: int = 500) -> None:
+        self.calls: list[str] = []
+        self.play = play
+        self.album_tracks = album_tracks
+        self.track_status = track_status
+        self.fail_service = fail_service
+        self.fail_status = fail_status
+
+    async def __call__(
+        self,
+        hass: Any,
+        runtime: Any,
+        service: str,
+        data: Any,
+        *,
+        context: Any = None,
+    ) -> dict[str, Any]:
+        self.calls.append(service)
+        if service == SERVICE_GET_ALBUM_TRACKS:
+            if self.fail_service == SERVICE_GET_ALBUM_TRACKS:
+                return {"status": self.fail_status, "content": {}}
+            return {"status": self.track_status, "content": {"Items": list(self.album_tracks)}}
+        if service == SERVICE_QUEUE_CLEAR:
+            return {"status": 200, "content": {"success": True}}
+        if service == SERVICE_QUEUE_ADD:
+            return {"status": 200, "content": {"success": True}}
+        raise AssertionError(f"Unexpected service call: {service!r}")
+
+
+def _make_album_store() -> Any:
+    """A real ``AlbumTrackingStore`` with a recording backend."""
+    from custom_components.jellyfin_assist.album_tracking_store import AlbumTrackingStore
+
+    saves: list[Any] = []
+
+    class _Backend:
+        async def async_load(self) -> Any:
+            return None
+
+        async def async_save(self, data: Any) -> None:
+            saves.append(data)
+
+    return AlbumTrackingStore(_Backend(), storage_key="jma_album_tracking"), saves
+
+
+def _seed_completed(store: Any, user_id: str, album_id: str, song_ids: list[str]) -> None:
+    """Pre-seed a completed-song set directly in the store payload."""
+    entry = store._entry(user_id, album_id)
+    entry["completed_song_ids"] = list(song_ids)
+    entry["updated_at"] = 0.0
+
+
+class TestPendingMusicAlbumFailureMatrix:
+    """F6: full 8-scenario failure-mode matrix for the pending by-ID album
+    path. Each scenario asserts real service-call sequences and the
+    album-tracking-store state, so it is RED on pre-fix code."""
+
+    # Scenario 1 — album lookup transport failure (F2/F3: structured
+    # AlbumLookupError, explicit operation + media_player; F1: a failed
+    # lookup must NOT wipe completion progress).
+    def test_s1_album_lookup_failed_no_playback_no_reset(self) -> None:
+        runtime = _make_runtime()
+        store, _saves = _make_album_store()
+        runtime.album_tracking_store = store
+        _seed_completed(store, runtime.user_id, _ALBUM_B_ID, ["b-t1", "b-t2"])
+        hass = _make_fake_hass()
+        _seed_pending_selection(runtime, operation="play")
+        runtime.client.async_get_item = AsyncMock(return_value=_album_b_native_item())
+        action = _RecordingAction(None, _ALBUM_B_TRACKS, track_status=404)
+
+        with patch(
+            "custom_components.jellyfin_assist.orchestration._action",
+            new=action,
+        ), patch(
+            "custom_components.jellyfin_assist.orchestration.async_prepare_play_session",
+            new=AsyncMock(side_effect=AssertionError("prepare must not run")),
+        ), patch(
+            "custom_components.jellyfin_assist.orchestration.async_play_item",
+            new=AsyncMock(side_effect=AssertionError("play must not run")),
+        ):
+            result = run(async_play_pending_media(hass, runtime, selection=2))
+
+        assert result["success"] is False
+        assert result["status"] == "album_lookup_failed"
+        assert "no playable" not in result["message"]  # F2: not "empty"
+        # F3: explicit operation + media_player carried into the result.
+        assert result["operation"] == "play"
+        assert result["media_player"] == _PLAYER
+        assert result["jellyfin_id"] == _ALBUM_B_ID
+        # F1: a failed lookup must preserve completion progress.
+        assert store.completed_ids(runtime.user_id, _ALBUM_B_ID) == {"b-t1", "b-t2"}
+        # No playback, no queue mutation, no pending-release.
+        assert SERVICE_QUEUE_CLEAR not in action.calls
+        assert SERVICE_QUEUE_ADD not in action.calls
+        assert runtime.pending_selection is not None
+        assert "album_id" not in result.get("playback_plan", {})
+
+    # Scenario 2 — album resolves but has no playable tracks (F2: structured
+    # LookupError -> album_empty, distinct from lookup_failed; F1: an empty
+    # album must NOT wipe completion progress).
+    def test_s2_album_empty_distinct_from_lookup_failed(self) -> None:
+        runtime = _make_runtime()
+        store, _saves = _make_album_store()
+        runtime.album_tracking_store = store
+        _seed_completed(store, runtime.user_id, _ALBUM_B_ID, ["b-t1", "b-t2"])
+        hass = _make_fake_hass()
+        _seed_pending_selection(runtime, operation="play")
+        runtime.client.async_get_item = AsyncMock(return_value=_album_b_native_item())
+        action = _RecordingAction(None, [], track_status=200)
+
+        with patch(
+            "custom_components.jellyfin_assist.orchestration._action",
+            new=action,
+        ), patch(
+            "custom_components.jellyfin_assist.orchestration.async_prepare_play_session",
+            new=AsyncMock(side_effect=AssertionError("prepare must not run")),
+        ), patch(
+            "custom_components.jellyfin_assist.orchestration.async_play_item",
+            new=AsyncMock(side_effect=AssertionError("play must not run")),
+        ):
+            result = run(async_play_pending_media(hass, runtime, selection=2))
+
+        assert result["success"] is False
+        assert result["status"] == "album_empty"  # F2: the empty branch, not lookup_failed
+        assert result["operation"] == "play"
+        assert result["media_player"] == _PLAYER
+        # F1: an empty album must preserve completion progress.
+        assert store.completed_ids(runtime.user_id, _ALBUM_B_ID) == {"b-t1", "b-t2"}
+        assert SERVICE_QUEUE_CLEAR not in action.calls
+        assert SERVICE_QUEUE_ADD not in action.calls
+        assert runtime.pending_selection is not None
+
+    # Scenario 3 — repeat/session prepare fails before any queue touch.
+    def test_s3_repeat_reset_failed_no_queue_touch(self) -> None:
+        runtime = _make_runtime()
+        hass = _make_fake_hass()
+        _seed_pending_selection(runtime, operation="play")
+        runtime.client.async_get_item = AsyncMock(return_value=_album_b_native_item())
+        action = _RecordingAction(None, _ALBUM_B_TRACKS, track_status=200)
+
+        with patch(
+            "custom_components.jellyfin_assist.orchestration._action",
+            new=action,
+        ), patch(
+            "custom_components.jellyfin_assist.orchestration.async_prepare_play_session",
+            new=AsyncMock(return_value={"success": False}),
+        ), patch(
+            "custom_components.jellyfin_assist.orchestration.async_play_item",
+            new=AsyncMock(side_effect=AssertionError("play must not run")),
+        ):
+            result = run(async_play_pending_media(hass, runtime, selection=2))
+
+        assert result["success"] is False
+        assert result["status"] == "repeat_reset_failed"
+        # Prepare failed, so the queue was never cleared or added.
+        assert SERVICE_QUEUE_CLEAR not in action.calls
+        assert SERVICE_QUEUE_ADD not in action.calls
+        assert runtime.pending_selection is not None
+
+    # Scenario 4 — queue clear fails after prepare succeeds.
+    def test_s4_queue_clear_failed_no_play(self) -> None:
+        runtime = _make_runtime()
+        hass = _make_fake_hass()
+        _seed_pending_selection(runtime, operation="play")
+        runtime.client.async_get_item = AsyncMock(return_value=_album_b_native_item())
+
+        class _FailClear(_RecordingAction):
+            async def __call__(self, hass, runtime, service, data, *, context=None):
+                if service == SERVICE_QUEUE_CLEAR:
+                    self.calls.append(service)
+                    return {"status": 500, "content": {}}
+                return await super().__call__(hass, runtime, service, data, context=context)
+
+        action = _FailClear(None, _ALBUM_B_TRACKS, track_status=200)
+
+        with patch(
+            "custom_components.jellyfin_assist.orchestration._action",
+            new=action,
+        ), patch(
+            "custom_components.jellyfin_assist.orchestration.async_prepare_play_session",
+            new=AsyncMock(return_value={"success": True}),
+        ), patch(
+            "custom_components.jellyfin_assist.orchestration.async_play_item",
+            new=AsyncMock(side_effect=AssertionError("play must not run")),
+        ):
+            result = run(async_play_pending_media(hass, runtime, selection=2))
+
+        assert result["success"] is False
+        assert result["status"] == "queue_clear_failed"
+        assert SERVICE_QUEUE_CLEAR in action.calls  # clear was attempted
+        assert SERVICE_QUEUE_ADD not in action.calls  # no add after a failed clear
+        assert runtime.pending_selection is not None
+
+    # Scenario 5 — a mid-album queue add fails (2nd track).
+    def test_s5_queue_add_failed_mid_album(self) -> None:
+        runtime = _make_runtime()
+        hass = _make_fake_hass()
+        _seed_pending_selection(runtime, operation="play")
+        runtime.client.async_get_item = AsyncMock(return_value=_album_b_native_item())
+        # First add succeeds, second fails.
+        add_counts = {"n": 0}
+
+        class _FailSecondAdd(_RecordingAction):
+            async def __call__(self, hass, runtime, service, data, *, context=None):
+                if service == SERVICE_QUEUE_ADD:
+                    add_counts["n"] += 1
+                    if add_counts["n"] >= 2:
+                        self.calls.append(service)
+                        return {"status": 500, "content": {}}
+                return await super().__call__(hass, runtime, service, data, context=context)
+
+        action = _FailSecondAdd(None, _ALBUM_B_TRACKS, track_status=200)
+
+        with patch(
+            "custom_components.jellyfin_assist.orchestration._action",
+            new=action,
+        ), patch(
+            "custom_components.jellyfin_assist.orchestration.async_prepare_play_session",
+            new=AsyncMock(return_value={"success": True}),
+        ), patch(
+            "custom_components.jellyfin_assist.orchestration.async_play_item",
+            new=AsyncMock(side_effect=AssertionError("play must not run")),
+        ):
+            result = run(async_play_pending_media(hass, runtime, selection=2))
+
+        assert result["success"] is False
+        assert result["status"] == "queue_add_failed"
+        # First add succeeded, second failed; no playback issued.
+        assert action.calls.count(SERVICE_QUEUE_ADD) == 2
+        assert runtime.pending_selection is not None
+        assert result["jellyfin_id"] == "b-t2"  # the failing item is reported
+
+    # Scenario 6 — playback fails after a successful queue.
+    def test_s6_playback_failed_after_queue_success(self) -> None:
+        runtime = _make_runtime()
+        hass = _make_fake_hass()
+        _seed_pending_selection(runtime, operation="play")
+        runtime.client.async_get_item = AsyncMock(return_value=_album_b_native_item())
+        action = _RecordingAction(None, _ALBUM_B_TRACKS, track_status=200)
+
+        with patch(
+            "custom_components.jellyfin_assist.orchestration._action",
+            new=action,
+        ), patch(
+            "custom_components.jellyfin_assist.orchestration.async_prepare_play_session",
+            new=AsyncMock(return_value={"success": True}),
+        ), patch(
+            "custom_components.jellyfin_assist.orchestration.async_play_item",
+            new=AsyncMock(return_value={"success": False}),
+        ):
+            result = run(async_play_pending_media(hass, runtime, selection=2))
+
+        assert result["success"] is False
+        assert result["status"] == "playback_failed"
+        # The full queue was added before the (failed) play.
+        assert SERVICE_QUEUE_CLEAR in action.calls
+        assert action.calls.count(SERVICE_QUEUE_ADD) == 2
+        # Pending is NOT released on a failed play.
+        assert runtime.pending_selection is not None
+
+    # Scenario 7 — successful play resets album after plan validation (F1).
+    def test_s7_play_success_resets_album_after_validation(self) -> None:
+        runtime = _make_runtime()
+        store, _saves = _make_album_store()
+        runtime.album_tracking_store = store
+        _seed_completed(store, runtime.user_id, _ALBUM_B_ID, ["b-t1", "b-t2"])
+        assert store.completed_ids(runtime.user_id, _ALBUM_B_ID) == {"b-t1", "b-t2"}
+        hass = _make_fake_hass()
+        _seed_pending_selection(runtime, operation="play")
+        runtime.client.async_get_item = AsyncMock(return_value=_album_b_native_item())
+        action = _RecordingAction(None, _ALBUM_B_TRACKS, track_status=200)
+
+        with patch(
+            "custom_components.jellyfin_assist.orchestration._action",
+            new=action,
+        ), patch(
+            "custom_components.jellyfin_assist.orchestration.async_prepare_play_session",
+            new=AsyncMock(return_value={"success": True}),
+        ), patch(
+            "custom_components.jellyfin_assist.orchestration.async_play_item",
+            new=AsyncMock(return_value={"success": True}),
+        ):
+            result = run(async_play_pending_media(hass, runtime, selection=2))
+
+        assert result["success"] is True
+        assert result["status"] == "playing"
+        # F1: reset happened AFTER plan validation -> completion wiped.
+        assert store.completed_ids(runtime.user_id, _ALBUM_B_ID) == frozenset()
+        # Pending released on success.
+        assert runtime.pending_selection is None
+
+    # Scenario 8 — successful add DOES reset album (D3 reset-on-add
+    # preserved EXACTLY as-is; the pending arm passes
+    # ``reset_album_tracking=True`` unconditionally).
+    def test_s8_add_success_resets_album_preserved_d3(self) -> None:
+        runtime = _make_runtime()
+        store, _saves = _make_album_store()
+        runtime.album_tracking_store = store
+        _seed_completed(store, runtime.user_id, _ALBUM_B_ID, ["b-t1", "b-t2"])
+        hass = _make_fake_hass()
+        _seed_pending_selection(runtime, operation="add")
+        runtime.client.async_get_item = AsyncMock(return_value=_album_b_native_item())
+
+        async def fake_add_item(hass, runtime, *, item, media_player):
+            assert item["id"] in ("b-t1", "b-t2")
+            return {"success": True, "status": "added"}
+
+        action = _RecordingAction(None, _ALBUM_B_TRACKS, track_status=200)
+
+        with patch(
+            "custom_components.jellyfin_assist.orchestration._action",
+            new=action,
+        ), patch(
+            "custom_components.jellyfin_assist.orchestration.async_queue_add_item",
+            new=fake_add_item,
+        ), patch(
+            "custom_components.jellyfin_assist.orchestration.async_prepare_play_session",
+            new=AsyncMock(side_effect=AssertionError("prepare must not run for add")),
+        ), patch(
+            "custom_components.jellyfin_assist.orchestration.async_play_item",
+            new=AsyncMock(side_effect=AssertionError("play must not run for add")),
+        ):
+            result = run(async_play_pending_media(hass, runtime, selection=2))
+
+        assert result["success"] is True
+        assert result["status"] == "added"
+        # D3: reset-on-add is preserved EXACTLY as-is — completion is wiped
+        # even on the add path.
+        assert store.completed_ids(runtime.user_id, _ALBUM_B_ID) == frozenset()
+        # No clear, no prepare, no play.
+        assert SERVICE_QUEUE_CLEAR not in action.calls
+        assert runtime.pending_selection is None
