@@ -1753,6 +1753,30 @@ async def async_media_orchestrator(
             context=context,
         )
         if not resume_resolution.get("success", False):
+            if resume_resolution.get("status") == "multiple_matches":
+                pending_items = [dict(item) for item in resume_resolution.get("items", []) if isinstance(item, Mapping)]
+                runtime.pending_selection = {
+                    "items": pending_items,
+                    "media_player": resolved_player,
+                    "operation": requested_operation,
+                    "query": resume_resolution.get("query", resolved_query),
+                    "intent": resume_resolution.get("intent") or resume_resolution.get("media_type") or "MusicAlbum",
+                }
+                heading = f'I found {len(pending_items)} possible matches for "{resume_resolution.get("query", resolved_query)}".'
+                choices = _pending_choice_text(pending_items)
+                pending_response = f"{heading}\n{choices}\n\nPlease select a number."
+                return _base_result(
+                    success=False,
+                    status=_text(resume_resolution.get("status")),
+                    operation=requested_operation,
+                    intent=resume_resolution.get("intent"),
+                    query=resume_resolution.get("query", resolved_query),
+                    message=pending_response,
+                    item=resume_resolution.get("item"),
+                    items=pending_items,
+                    media_player=resolved_player,
+                    media_type=resume_resolution.get("media_type"),
+                )
             resume_resolution.setdefault("operation", requested_operation)
             resume_resolution.setdefault("media_player", resolved_player)
             return resume_resolution
@@ -1940,7 +1964,7 @@ async def async_play_pending_media(
     pending_items = [dict(item) for item in pending_items_raw if isinstance(item, Mapping)] if isinstance(pending_items_raw, list) else []
     pending_player = _text(pending.get("media_player")) if isinstance(pending, Mapping) else ""
     pending_operation = _text(pending.get("operation")).lower() if isinstance(pending, Mapping) else "play"
-    if pending_operation not in {"play", "add"}:
+    if pending_operation not in {"play", "add", "resume"}:
         pending_operation = "play"
     pending_query = _text(pending.get("query")) if isinstance(pending, Mapping) else ""
     pending_intent = _text(pending.get("intent")) if isinstance(pending, Mapping) else ""
@@ -2023,6 +2047,25 @@ async def async_play_pending_media(
         # resolver's musicalbum arm (SERVICE_GET_ALBUM_TRACKS), never
         # re-entering the catalog search. The by-ID path is type-agnostic by
         # design for reuse by other container types in a future fix.
+        if pending_operation == "resume":
+            # Resume: resolve by `selected_id` and hand off to
+            # ``async_resume_album`` (first-unplayed-track resume). No
+            # ``reset_album_tracking`` — a resume that reset tracking
+            # would be indistinguishable from play.
+            result = await async_resume_album(
+                hass,
+                runtime,
+                album_id=selected_id,
+                media_player=pending_player,
+                context=context,
+            )
+            if pending_query:
+                result["query"] = pending_query
+            if pending_intent:
+                result["intent"] = pending_intent
+            if result.get("success", False):
+                runtime.pending_selection = None
+            return result
         pending_item = pending_items[selected_number - 1]
         album_artist = _text(item.get("artist_name")) or _text(item.get("album_artist"))
         album_year = _optional_int(pending_item.get("year"))
