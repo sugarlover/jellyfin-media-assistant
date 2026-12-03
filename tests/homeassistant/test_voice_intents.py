@@ -35,8 +35,8 @@ def run(coro: Any) -> Any:
 
 
 def test_native_intent_inventory_is_complete_and_described() -> None:
-    assert len(NATIVE_INTENT_TYPES) == 30
-    assert len(set(NATIVE_INTENT_TYPES)) == 30
+    assert len(NATIVE_INTENT_TYPES) == 31
+    assert len(set(NATIVE_INTENT_TYPES)) == 31
     assert set(NATIVE_INTENT_TYPES) == set(INTENT_DESCRIPTIONS)
     assert all(name.startswith("JellyfinAssist") for name in NATIVE_INTENT_TYPES)
 
@@ -492,6 +492,97 @@ def test_resume_album_request_without_player_still_routes_resume() -> None:
         "media_type": "MusicAlbum",
         "media_player": "",
         "operation": "resume",
+    }
+
+
+def test_playlist_add_request_routes_to_media_orchestrator_with_add() -> None:
+    """"add the playlist X to the queue" dispatches to media_orchestrator with op=add and media_type=MusicPlaylist."""
+    call = build_voice_script_call(
+        "JellyfinAssistMusicPlaylistAdd",
+        {
+            "playlist_request": "  My Coffee Mix. ",
+            "media_player": "media_player.example_chromecast",
+        },
+    )
+
+    assert call.service == "media_orchestrator"
+    assert call.domain == "jellyfin_assist"
+    assert call.data == {
+        "query": "My Coffee Mix",
+        "media_type": "MusicPlaylist",
+        "media_player": "media_player.example_chromecast",
+        "operation": "add",
+    }
+
+
+def test_playlist_add_request_without_player_still_routes_add() -> None:
+    """playlist add without an explicit player still dispatches add."""
+    call = build_voice_script_call(
+        "JellyfinAssistMusicPlaylistAdd",
+        {"playlist_request": "Morning Groove"},
+    )
+
+    assert call.service == "media_orchestrator"
+    assert call.data == {
+        "query": "Morning Groove",
+        "media_type": "MusicPlaylist",
+        "media_player": "",
+        "operation": "add",
+    }
+
+
+def test_playlist_add_handler_calls_orchestrator_and_returns_speech(
+    tmp_path: Path,
+) -> None:
+    """Full voice path — "add the playlist X to the queue" -> intent -> service call."""
+    hass = FakeHass(tmp_path)
+    context = object()
+
+    async def orchestrator(call: ServiceCall) -> dict[str, Any]:
+        assert call.data == {
+            "query": "My Coffee Mix",
+            "media_type": "MusicPlaylist",
+            "media_player": "media_player.example_chromecast",
+            "operation": "add",
+        }
+        return {
+            "success": True,
+            "status": "added_to_queue",
+            "speak": "Added playlist: My Coffee Mix to the queue.",
+        }
+
+    hass.services.async_register(
+        "jellyfin_assist",
+        "media_orchestrator",
+        orchestrator,
+    )
+    handler = JellyfinAssistIntentHandler("JellyfinAssistMusicPlaylistAdd")
+    intent_obj = Intent(
+        hass,
+        {
+            "playlist_request": {"value": "My Coffee Mix"},
+            "media_player": {"value": "media_player.example_chromecast"},
+        },
+        context=context,
+    )
+
+    response = run(handler.async_handle(intent_obj))
+
+    assert response.speech["plain"]["speech"] == (
+        "Added playlist: My Coffee Mix to the queue."
+    )
+    assert hass.services.calls[-1] == {
+        "domain": "jellyfin_assist",
+        "service": "media_orchestrator",
+        "data": {
+            "query": "My Coffee Mix",
+            "media_type": "MusicPlaylist",
+            "media_player": "media_player.example_chromecast",
+            "operation": "add",
+        },
+        "blocking": True,
+        "return_response": True,
+        "context": context,
     }
 
 

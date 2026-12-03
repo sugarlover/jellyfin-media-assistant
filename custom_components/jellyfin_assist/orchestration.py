@@ -1726,6 +1726,13 @@ async def async_media_orchestrator(
                 playlist_id=playlist_id,
                 media_player=resolved_player,
             )
+        if requested_operation == "add":
+            return await async_append_playlist(
+                hass,
+                runtime,
+                playlist_id=playlist_id,
+                media_player=resolved_player,
+            )
         return await async_play_playlist(
             hass,
             runtime,
@@ -2954,7 +2961,141 @@ async def async_resume_playlist(
     )
 
 
+async def async_append_playlist(
+    hass: Any,
+    runtime: JellyfinAssistRuntime,
+    *,
+    playlist_id: str,
+    media_player: str,
+    context: Any = None,
+) -> dict[str, Any]:
+    """Append every track of a playlist to the existing queue without playing.
+
+    Fetches the playlist's ordered track plan via ``get_playlist_tracks``,
+    then adds each track to the media queue via ``queue_add``. Unlike
+    :func:`async_play_playlist`, this does NOT clear the queue and does NOT
+    play the first track — it appends onto the existing queue. It DOES
+    reset the playlist tracking store for this ``(user_id, playlist_id)``
+    (D3, mirroring ``async_play_playlist``) and DOES set the playlist queue
+    origin (``queued_playlist_id``) so the completion hook (card 2) marks
+    this playlist's tracks complete when they are later played from the
+    queue.
+    """
+
+    playlist_store = runtime.playlist_tracking_store
+    user_id = runtime.user_id
+
+    # Fetch the full playlist track plan.
+    response = await _action(
+        hass,
+        runtime,
+        SERVICE_GET_PLAYLIST_TRACKS,
+        {"playlist_id": playlist_id},
+        context=context,
+    )
+    status = int(response.get("status", 0) or 0)
+    playlist_items = _raw_items(response)
+    if status != 200:
+        return _base_result(
+            success=False,
+            status="playlist_lookup_failed",
+            operation="append_playlist",
+            intent="MusicPlaylist",
+            query=None,
+            message="I could not retrieve the playlist tracks from Jellyfin.",
+            jellyfin_id=playlist_id,
+            media_player=media_player,
+            http_status=status,
+        )
+    if not playlist_items:
+        return _base_result(
+            success=False,
+            status="playlist_empty",
+            operation="append_playlist",
+            intent="MusicPlaylist",
+            query=None,
+            message="That playlist has no playable tracks in Jellyfin.",
+            jellyfin_id=playlist_id,
+            media_player=media_player,
+        )
+
+    # Reset playlist tracking before building the full-track queue (D3).
+    # Adding a playlist plays it from the beginning, like album-add.
+    playlist_name = _text(playlist_items[0].get("Name")) or "Playlist"
+    if playlist_store is not None and user_id:
+        try:
+            await playlist_store.reset_playlist(user_id, playlist_id)
+        except Exception:
+            _LOGGER.debug(
+                "Playlist tracking: reset_playlist failed for %s; continuing",
+                playlist_id,
+                exc_info=True,
+            )
+
+    plan = [_playlist_track_item(raw, playlist_name=playlist_name) for raw in playlist_items]
+
+    # Append every track to the existing queue (no clearing, no playback).
+    last_queue_response: dict[str, Any] = {}
+    for item in plan:
+        item_type = _text(item.get("type"))
+        queue_response = await _action(
+            hass,
+            runtime,
+            SERVICE_QUEUE_ADD,
+            {
+                "media_player": media_player,
+                "id": _text(item.get("id")),
+                "name": _text(item.get("name")),
+                "type": item_type,
+                "artist": _text(item.get("artist_name")) or _text(item.get("album_artist")),
+                "album": _text(item.get("album")),
+                "series": "",
+                "season": "",
+                "episode": "",
+            },
+            context=context,
+        )
+        last_queue_response = queue_response
+        if int(queue_response.get("status", 0) or 0) != 200:
+            return _base_result(
+                success=False,
+                status="queue_add_failed",
+                operation="append_playlist",
+                intent="MusicPlaylist",
+                query=None,
+                message=f"I could not add {_text(item.get('name')) or 'a track'} to the media queue.",
+                jellyfin_id=item.get("id"),
+                item=item,
+                media_player=media_player,
+                queue_response=queue_response,
+            )
+
+    description = _clean_message(_pending_direct_description(plan[0]))
+    message = (
+        f"Added playlist to the queue: {description} — "
+        f"{len(plan)} track{'s' if len(plan) != 1 else ''} queued."
+    )
+    # Carry the playlist queue origin; the completion hook (card 2) marks
+    # playlist tracks complete only while this is set.
+    runtime.queued_playlist_id = playlist_id
+    return _base_result(
+        success=True,
+        status="added_to_queue",
+        operation="append_playlist",
+        intent="MusicPlaylist",
+        query=None,
+        message=message,
+        jellyfin_id=plan[0].get("id"),
+        item=plan[0],
+        playback_plan=plan,
+        media_player=media_player,
+        total_tracks=len(plan),
+        queue_response=last_queue_response,
+    )
+
+
 __all__ = [
+    "async_append_playlist",
     "async_media_orchestrator",
     "async_play_pending_media",
     "async_play_playlist",

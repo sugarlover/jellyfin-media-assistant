@@ -32,6 +32,7 @@ from custom_components.jellyfin_assist.const import (
     SERVICE_RESOLVE_MEDIA_PLAYER,
 )
 from custom_components.jellyfin_assist.orchestration import (
+    async_append_playlist,
     async_media_orchestrator,
     async_play_pending_media,
     async_play_playlist,
@@ -931,3 +932,209 @@ class TestSessionClosedRuntimeErrorContained:
         ))
 
         runtime.client.async_post_playing_items.assert_awaited_once()
+
+
+# ---------------------------------------------------------------------------
+# append-to-queue: "add the playlist X to the queue" queues every track
+# in playlist order, does NOT clear the queue, does NOT play, and does
+# NOT touch the tracking store
+# ---------------------------------------------------------------------------
+
+class TestAppendPlaylistToQueue:
+    """Adding a playlist appends every track in order without playing."""
+
+    def test_append_queues_all_tracks_in_order_without_clearing(self) -> None:
+        tracks = [
+            _make_raw_track("t1", "Track 1", 1),
+            _make_raw_track("t2", "Track 2", 2),
+            _make_raw_track("t3", "Track 3", 3),
+        ]
+        store = _FakePlaylistStore(completed={"t1"})
+        runtime = _make_runtime(playlist_tracking_store=store)
+        hass = _make_fake_hass()
+
+        with patch(
+            "custom_components.jellyfin_assist.orchestration._action",
+            new=lambda h, r, s, d, *, c=None, **kw: _fake_action(
+                h, r, s, d, context=c, playlist_items=tracks
+            ),
+        ):
+            result = run(async_append_playlist(
+                hass,
+                runtime,
+                playlist_id="playlist-1",
+                media_player="media_player.test",
+            ))
+
+        assert result["success"] is True
+        assert result["status"] == "added_to_queue"
+        assert result["total_tracks"] == 3
+        # All tracks queued in playlist order (no filtering, no clearing).
+        plan_ids = [item["id"] for item in result["playback_plan"]]
+        assert plan_ids == ["t1", "t2", "t3"]
+        # The store WAS reset for this (user, playlist) (D3): a fresh add
+        # plays from the beginning, mirroring album-add semantics.
+        assert store.reset_called_with == [("user-1", "playlist-1")]
+        assert store.completed_ids("user-1", "playlist-1") == frozenset()
+        # No playback, but the queue origin IS set so the completion hook
+        # (card 2) marks this playlist's tracks complete when later played.
+        assert "playback_response" not in result
+        assert runtime.queued_playlist_id == "playlist-1"
+
+    def test_append_does_not_play_first_track(self) -> None:
+        tracks = [
+            _make_raw_track("t1", "Track 1", 1),
+            _make_raw_track("t2", "Track 2", 2),
+        ]
+        runtime = _make_runtime(playlist_tracking_store=None)
+        hass = _make_fake_hass()
+
+        with patch(
+            "custom_components.jellyfin_assist.orchestration._action",
+            new=lambda h, r, s, d, *, c=None, **kw: _fake_action(
+                h, r, s, d, context=c, playlist_items=tracks
+            ),
+        ), patch(
+            "custom_components.jellyfin_assist.orchestration.async_play_item",
+            new=AsyncMock(return_value={"success": True}),
+        ) as play_mock:
+            result = run(async_append_playlist(
+                hass,
+                runtime,
+                playlist_id="playlist-1",
+                media_player="media_player.test",
+            ))
+
+        assert result["success"] is True
+        play_mock.assert_not_awaited()
+
+    def test_append_empty_playlist_returns_playlist_empty(self) -> None:
+        runtime = _make_runtime(playlist_tracking_store=None)
+        hass = _make_fake_hass()
+
+        with patch(
+            "custom_components.jellyfin_assist.orchestration._action",
+            new=lambda h, r, s, d, *, c=None, **kw: _fake_action(
+                h, r, s, d, context=c, playlist_items=[]
+            ),
+        ):
+            result = run(async_append_playlist(
+                hass,
+                runtime,
+                playlist_id="playlist-1",
+                media_player="media_player.test",
+            ))
+
+        assert result["success"] is False
+        assert result["status"] == "playlist_empty"
+
+    def test_append_lookup_failure_returns_playlist_lookup_failed(self) -> None:
+        runtime = _make_runtime(playlist_tracking_store=None)
+        hass = _make_fake_hass()
+
+        async def _failing_lookup(h, r, s, d, *, c=None, **kw):
+            return {"status": 500, "content": {}}
+
+        with patch(
+            "custom_components.jellyfin_assist.orchestration._action",
+            new=_failing_lookup,
+        ):
+            result = run(async_append_playlist(
+                hass,
+                runtime,
+                playlist_id="playlist-1",
+                media_player="media_player.test",
+            ))
+
+        assert result["success"] is False
+        assert result["status"] == "playlist_lookup_failed"
+
+    def test_append_queue_add_failure_returns_queue_add_failed(self) -> None:
+        tracks = [
+            _make_raw_track("t1", "Track 1", 1),
+            _make_raw_track("t2", "Track 2", 2),
+        ]
+        runtime = _make_runtime(playlist_tracking_store=None)
+        hass = _make_fake_hass()
+
+        calls = {"queue_add": 0}
+
+        async def _failing_action(h, r, s, d, *, c=None, **kw):
+            if s == SERVICE_GET_PLAYLIST_TRACKS:
+                return {"status": 200, "content": {"Items": tracks}}
+            if s == SERVICE_QUEUE_ADD:
+                calls["queue_add"] += 1
+                if calls["queue_add"] == 2:
+                    return {"status": 500, "content": {}}
+                return {"status": 200, "content": {"success": True}}
+            return {"status": 200, "content": {}}
+
+        with patch(
+            "custom_components.jellyfin_assist.orchestration._action",
+            new=_failing_action,
+        ):
+            result = run(async_append_playlist(
+                hass,
+                runtime,
+                playlist_id="playlist-1",
+                media_player="media_player.test",
+            ))
+
+        assert result["success"] is False
+        assert result["status"] == "queue_add_failed"
+
+    def test_completion_hook_marks_added_tracks_complete_for_origin_set_by_add(self) -> None:
+        from custom_components.jellyfin_assist.advancement import (
+            _async_mark_playlist_completion,
+        )
+
+        tracks = [
+            _make_raw_track("t1", "Track 1", 1),
+            _make_raw_track("t2", "Track 2", 2),
+            _make_raw_track("t3", "Track 3", 3),
+        ]
+        store = _FakePlaylistStore(completed={"t1"})
+        runtime = _make_runtime(playlist_tracking_store=store)
+        hass = _make_fake_hass()
+
+        with patch(
+            "custom_components.jellyfin_assist.orchestration._action",
+            new=lambda h, r, s, d, *, c=None, **kw: _fake_action(
+                h, r, s, d, context=c, playlist_items=tracks
+            ),
+        ):
+            result = run(async_append_playlist(
+                hass,
+                runtime,
+                playlist_id="playlist-1",
+                media_player="media_player.test",
+            ))
+        assert result["success"] is True
+
+        # Add bound the completion hook: it reset the store and set the
+        # queued-playlist origin, so the hook now marks this playlist's
+        # tracks complete when they are later played.
+        assert runtime.queued_playlist_id == "playlist-1"
+        assert store.reset_called_with == [("user-1", "playlist-1")]
+
+        # Drive the completion hook per added track: with the add-set
+        # origin present, each added audio track is marked complete.
+        runtime.client.async_get_item = AsyncMock(
+            side_effect=lambda user_id, item_id: {
+                "Id": item_id,
+                "Type": "Audio",
+            }
+        )
+        for item_id in ("t1", "t2", "t3"):
+            run(_async_mark_playlist_completion(runtime, item_id))
+
+        assert store.marked == [
+            ("user-1", "playlist-1", "t1"),
+            ("user-1", "playlist-1", "t2"),
+            ("user-1", "playlist-1", "t3"),
+        ]
+        assert store.completed_ids("user-1", "playlist-1") == {
+            "t1",
+            "t2",
+            "t3",
+        }

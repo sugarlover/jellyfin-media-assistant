@@ -182,6 +182,16 @@ intents:
           - "resume [the] playlist {playlist_request} on {media_player}"
           - "resume [the] playlist {playlist_request}"
 
+  JellyfinAssistMusicPlaylistAdd:
+    data:
+      - sentences:
+          # Add a full playlist to the queue; the playlist_request wildcard
+          # carries the playlist title. The queued tracks are appended in
+          # playlist order without clearing the existing queue.
+          - "add [the] playlist {playlist_request} to {media_player}'s queue"
+          - "add [the] playlist {playlist_request} to the queue"
+          - "queue [the] playlist {playlist_request}"
+
 
   JellyfinAssistMusicSongPlay:
     data:
