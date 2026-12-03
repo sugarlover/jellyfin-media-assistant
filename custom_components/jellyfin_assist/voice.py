@@ -301,6 +301,21 @@ def build_voice_script_call(
 
     request_slot, media_type, operation = media_spec
     request = _required_clean_request(slots, request_slot)
+
+    # The generic add/play wildcards absorb "the playlist X" into the media
+    # slot; re-route to the dedicated playlist intent before the beginning/
+    # artist/episode slot post-processing runs.
+    if intent_type in (INTENT_MEDIA_ADD, INTENT_MEDIA_PLAY):
+        lowered = request.lower()
+        if lowered.startswith("playlist "):
+            intent_type = (
+                INTENT_MUSIC_PLAYLIST_ADD
+                if intent_type == INTENT_MEDIA_ADD
+                else INTENT_MUSIC_PLAYLIST_PLAY
+            )
+            request_slot, media_type, operation = _MEDIA_REQUESTS[intent_type]
+            request = request[len("playlist "):].strip()
+
     artist = ""
     series = ""
 

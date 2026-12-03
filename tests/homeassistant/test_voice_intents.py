@@ -607,6 +607,175 @@ def test_playlist_add_handler_calls_orchestrator_and_returns_speech(
     }
 
 
+def test_media_add_handler_reroutes_playlist_request_to_music_playlist_add(
+    tmp_path: Path,
+) -> None:
+    """The generic add wildcard absorbing "the playlist X" re-routes to the
+    dedicated playlist intent: query stripped to X, op=add, MusicPlaylist."""
+    hass = FakeHass(tmp_path)
+    context = object()
+
+    async def orchestrator(call: ServiceCall) -> dict[str, Any]:
+        assert call.data == {
+            "query": "melissa",
+            "media_type": "MusicPlaylist",
+            "media_player": "media_player.example_chromecast",
+            "operation": "add",
+        }
+        return {
+            "success": True,
+            "status": "added_to_queue",
+            "speak": "Added playlist: melissa to the queue.",
+        }
+
+    hass.services.async_register(
+        "jellyfin_assist",
+        "media_orchestrator",
+        orchestrator,
+    )
+    handler = JellyfinAssistIntentHandler("JellyfinAssistMediaAdd")
+    intent_obj = Intent(
+        hass,
+        {
+            "media": {"value": "playlist melissa"},
+            "media_player": {"value": "media_player.example_chromecast"},
+        },
+        context=context,
+    )
+
+    response = run(handler.async_handle(intent_obj))
+
+    assert response.speech["plain"]["speech"] == (
+        "Added playlist: melissa to the queue."
+    )
+    assert hass.services.calls[-1] == {
+        "domain": "jellyfin_assist",
+        "service": "media_orchestrator",
+        "data": {
+            "query": "melissa",
+            "media_type": "MusicPlaylist",
+            "media_player": "media_player.example_chromecast",
+            "operation": "add",
+        },
+        "blocking": True,
+        "return_response": True,
+        "context": context,
+    }
+
+
+def test_media_play_handler_reroutes_playlist_request_to_music_playlist_play(
+    tmp_path: Path,
+) -> None:
+    """The generic play wildcard absorbing "the playlist X" re-routes to the
+    dedicated playlist intent: query stripped to X, op=play, MusicPlaylist."""
+    hass = FakeHass(tmp_path)
+    context = object()
+
+    async def orchestrator(call: ServiceCall) -> dict[str, Any]:
+        assert call.data == {
+            "query": "melissa",
+            "media_type": "MusicPlaylist",
+            "media_player": "media_player.example_chromecast",
+            "operation": "play",
+        }
+        return {
+            "success": True,
+            "status": "playing",
+            "speak": "Playing playlist: melissa on Example Chromecast.",
+        }
+
+    hass.services.async_register(
+        "jellyfin_assist",
+        "media_orchestrator",
+        orchestrator,
+    )
+    handler = JellyfinAssistIntentHandler("JellyfinAssistMediaPlay")
+    intent_obj = Intent(
+        hass,
+        {
+            "media": {"value": "playlist melissa"},
+            "media_player": {"value": "media_player.example_chromecast"},
+        },
+        context=context,
+    )
+
+    response = run(handler.async_handle(intent_obj))
+
+    assert response.speech["plain"]["speech"] == (
+        "Playing playlist: melissa on Example Chromecast."
+    )
+    assert hass.services.calls[-1] == {
+        "domain": "jellyfin_assist",
+        "service": "media_orchestrator",
+        "data": {
+            "query": "melissa",
+            "media_type": "MusicPlaylist",
+            "media_player": "media_player.example_chromecast",
+            "operation": "play",
+        },
+        "blocking": True,
+        "return_response": True,
+        "context": context,
+    }
+
+
+def test_generic_media_request_not_starting_with_playlist_is_not_rerouted(
+    tmp_path: Path,
+) -> None:
+    """Negative boundary: a title that does not start with "playlist " (space
+    required) stays on the generic intent with no MusicPlaylist media_type."""
+    hass = FakeHass(tmp_path)
+    context = object()
+
+    async def orchestrator(call: ServiceCall) -> dict[str, Any]:
+        assert call.data == {
+            "query": "Melissas playlist",
+            "media_player": "media_player.example_chromecast",
+            "operation": "add",
+            "season": None,
+            "episode": None,
+        }
+        assert "media_type" not in call.data
+        return {
+            "success": True,
+            "status": "added_to_queue",
+            "speak": "Added to the queue.",
+        }
+
+    hass.services.async_register(
+        "jellyfin_assist",
+        "media_orchestrator",
+        orchestrator,
+    )
+    handler = JellyfinAssistIntentHandler("JellyfinAssistMediaAdd")
+    intent_obj = Intent(
+        hass,
+        {
+            "media": {"value": "Melissas playlist"},
+            "media_player": {"value": "media_player.example_chromecast"},
+        },
+        context=context,
+    )
+
+    response = run(handler.async_handle(intent_obj))
+
+    assert response.speech["plain"]["speech"] == "Added to the queue."
+    assert hass.services.calls[-1] == {
+        "domain": "jellyfin_assist",
+        "service": "media_orchestrator",
+        "data": {
+            "query": "Melissas playlist",
+            "media_player": "media_player.example_chromecast",
+            "operation": "add",
+            "season": None,
+            "episode": None,
+        },
+        "blocking": True,
+        "return_response": True,
+        "context": context,
+    }
+
+
 def test_resume_album_handler_calls_orchestrator_and_returns_speech(
     tmp_path: Path,
 ) -> None:
