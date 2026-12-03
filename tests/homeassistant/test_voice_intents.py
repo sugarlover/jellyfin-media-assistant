@@ -515,6 +515,27 @@ def test_playlist_add_request_routes_to_media_orchestrator_with_add() -> None:
     }
 
 
+def test_playlist_add_player_named_sentence_dispatches_add_with_player() -> None:
+    """"add the playlist X to {player}" routes to the dedicated add intent
+    with op=add, media_type=MusicPlaylist, and the player value carried."""
+    call = build_voice_script_call(
+        "JellyfinAssistMusicPlaylistAdd",
+        {
+            "playlist_request": "  My Coffee Mix. ",
+            "media_player": "media_player.example_chromecast",
+        },
+    )
+
+    assert call.service == "media_orchestrator"
+    assert call.domain == "jellyfin_assist"
+    assert call.data == {
+        "query": "My Coffee Mix",
+        "media_type": "MusicPlaylist",
+        "media_player": "media_player.example_chromecast",
+        "operation": "add",
+    }
+
+
 def test_playlist_add_request_without_player_still_routes_add() -> None:
     """playlist add without an explicit player still dispatches add."""
     call = build_voice_script_call(

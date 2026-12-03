@@ -189,6 +189,7 @@ intents:
           # carries the playlist title. The queued tracks are appended in
           # playlist order without clearing the existing queue.
           - "add [the] playlist {playlist_request} to {media_player}'s queue"
+          - "add [the] playlist {playlist_request} (to|on) {media_player}"
           - "add [the] playlist {playlist_request} to the queue"
           - "queue [the] playlist {playlist_request}"
 
