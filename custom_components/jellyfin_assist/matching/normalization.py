@@ -20,6 +20,7 @@ _NON_ALPHANUMERIC_RE = re.compile(r"[^\w\s]", flags=re.UNICODE)
 _NUMERIC_ORDINAL_SPACING_RE = re.compile(r"\b(\d+)\s+(st|nd|rd|th)\b")
 _NUMERIC_ORDINAL_RE = re.compile(r"\b(\d{1,4})(st|nd|rd|th)\b", flags=re.IGNORECASE)
 _NUMERIC_TOKEN_RE = re.compile(r"\b\d+(?:st|nd|rd|th)?\b", flags=re.IGNORECASE)
+_TRAILING_QUALIFIER_RE = re.compile(r"\s*\[explicit\]\s*$", flags=re.IGNORECASE)
 
 
 class VariantMethod(StrEnum):
@@ -33,6 +34,7 @@ class VariantMethod(StrEnum):
     NUMERIC_ORDINAL_SPACING = "numeric_ordinal_spacing"
     NUMERIC_ORDINAL_TO_WORDS = "numeric_ordinal_to_words"
     COMPACT_SPACING = "compact_spacing"
+    QUALIFIER_FOLD = "qualifier_fold"
 
 
 _METHOD_ORDER = {method: index for index, method in enumerate(VariantMethod)}
@@ -352,6 +354,29 @@ def _consume_number_phrase(tokens: list[str], start: int) -> tuple[str, int] | N
         return _ordinal_suffix(ordinal_value), index
 
     return str(total + current), index
+
+
+def fold_decorative_qualifier(text: str) -> str | None:
+    """Strip a single trailing decorative ``[Explicit]`` bracketed qualifier.
+
+    Only the one known decorative qualifier is folded (decision D3). The
+    qualifier must be bracketed, case-insensitive, and at the end of the
+    title. A title that is only the qualifier (or only whitespace after
+    folding) has no safe core to fold into, so ``None`` is returned and the
+    fold is skipped rather than producing an empty core.
+    """
+
+    if not isinstance(text, str):
+        raise TypeError("text must be a string")
+
+    match = _TRAILING_QUALIFIER_RE.search(text)
+    if match is None:
+        return None
+
+    core = text[: match.start()].strip()
+    if not core:
+        return None
+    return core
 
 
 def _replace_number_words(value: str) -> str:

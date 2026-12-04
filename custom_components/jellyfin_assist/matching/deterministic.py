@@ -18,6 +18,7 @@ from .normalization import (
     VariantMethod,
     build_text_profile,
     find_shared_variants,
+    fold_decorative_qualifier,
 )
 
 
@@ -28,6 +29,7 @@ class DeterministicMatchMethod(StrEnum):
     UNICODE_CASEFOLD = "unicode_casefold"
     DIACRITIC_FOLD = "diacritic_fold"
     PUNCTUATION_SPACING = "punctuation_spacing"
+    DECORATIVE_QUALIFIER_FOLD = "decorative_qualifier_fold"
     NUMBER_EQUIVALENT = "number_equivalent"
     STYLIZED_NUMBER_ALIAS = "stylized_number_alias"
     COMPACT_SPACING = "compact_spacing"
@@ -43,6 +45,7 @@ _METHOD_SCORES: dict[DeterministicMatchMethod, int] = {
     DeterministicMatchMethod.UNICODE_CASEFOLD: 99,
     DeterministicMatchMethod.DIACRITIC_FOLD: 97,
     DeterministicMatchMethod.PUNCTUATION_SPACING: 95,
+    DeterministicMatchMethod.DECORATIVE_QUALIFIER_FOLD: 100,
     DeterministicMatchMethod.NUMBER_EQUIVALENT: 93,
     DeterministicMatchMethod.STYLIZED_NUMBER_ALIAS: 90,
     DeterministicMatchMethod.COMPACT_SPACING: 88,
@@ -176,6 +179,25 @@ def classify_deterministic_match(
         )
 
     shared_variants = find_shared_variants(query_profile, candidate_profile)
+
+    # Candidate-side decorative fold (D1/D2): a bracketed ``[Explicit]``
+    # qualifier carries no identifying information, so when the candidate
+    # title folds to the query's original value we classify it at full exact
+    # strength. The query side is deliberately NOT folded, so a query that
+    # includes the word (``Legacy explicit``) keeps selecting the tagged copy
+    # via the normal variant machinery.
+    folded_candidate = fold_decorative_qualifier(candidate_title)
+    if folded_candidate is not None and folded_candidate == query_profile.original:
+        return DeterministicTitleMatch(
+            query=query_profile.original,
+            candidate_title=candidate_title,
+            method=DeterministicMatchMethod.DECORATIVE_QUALIFIER_FOLD,
+            score=score_for_method(DeterministicMatchMethod.DECORATIVE_QUALIFIER_FOLD),
+            shared_value=query_profile.original,
+            query_methods=(VariantMethod.ORIGINAL,),
+            candidate_methods=(VariantMethod.QUALIFIER_FOLD,),
+        )
+
     if not shared_variants:
         return None
 

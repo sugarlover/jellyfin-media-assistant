@@ -58,6 +58,12 @@ _METHOD_THRESHOLDS: dict[DeterministicMatchMethod, ConfidenceThreshold] = {
         minimum_total_score=100,
         minimum_margin=3,
     ),
+    # A decorative [Explicit] tag carries no identifying information, so the
+    # fold is treated with the same trust as an exact original match (D2).
+    DeterministicMatchMethod.DECORATIVE_QUALIFIER_FOLD: ConfidenceThreshold(
+        minimum_total_score=100,
+        minimum_margin=3,
+    ),
     DeterministicMatchMethod.UNICODE_CASEFOLD: ConfidenceThreshold(
         minimum_total_score=99,
         minimum_margin=3,
