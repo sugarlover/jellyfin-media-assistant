@@ -25,7 +25,11 @@ import unicodedata
 from typing import Any
 
 from ..matching.context import MediaCandidate, MediaSearchContext
-from ..matching.normalization import TextProfile, build_text_profile
+from ..matching.normalization import (
+    TextProfile,
+    build_text_profile,
+    fold_decorative_qualifier,
+)
 from ..matching.phonetic import (
     build_phonetic_profiles,
     classify_phonetic_match,
@@ -478,6 +482,21 @@ class CatalogIndex:
         deterministic_ids: set[str] = set()
         for value in query_profile.values:
             deterministic_ids.update(self._variant_index.get(value, ()))
+        # Fold-aware nomination: a decorative ``[Explicit]`` candidate whose
+        # title (or alias) folds to a core that matches a query profile value
+        # is deterministic-eligible even when a clean twin already occupies
+        # the exact variant slot.  Only the candidate side is folded, never
+        # the query (D-query-side-invariant), so ``Legacy explicit`` still
+        # uniquely selects the tagged copy.  ``fold_decorative_qualifier`` is
+        # a cheap regex and ``build_text_profile`` runs only when a title
+        # actually folds (D-perf).
+        for record in self.records:
+            for source in (record.candidate.title, *record.candidate.title_aliases):
+                folded = fold_decorative_qualifier(source)
+                if folded is None:
+                    continue
+                if build_text_profile(folded).values & query_profile.values:
+                    deterministic_ids.add(record.item_id)
         deterministic_ids.intersection_update(eligible)
 
         if deterministic_ids:
