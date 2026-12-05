@@ -369,6 +369,38 @@ def test_unqualified_play_request_does_not_use_playlist_type() -> None:
     assert call.data["operation"] == "play"
 
 
+def test_this_song_prefix_is_stripped_from_generic_media_play() -> None:
+    """STT transcribes "play the song X" as "play this song X"; the
+    leading music-noun filler must be stripped so query is just X."""
+    call = build_voice_script_call(
+        "JellyfinAssistMediaPlay",
+        {"media": "this song Bohemian Rhapsody"},
+    )
+    assert call.data["query"] == "Bohemian Rhapsody"
+    assert call.data["operation"] == "play"
+
+
+def test_that_track_prefix_is_stripped_from_generic_media_play() -> None:
+    """Variant: "that track X" is also stripped to just X."""
+    call = build_voice_script_call(
+        "JellyfinAssistMediaPlay",
+        {"media": "that track Hotel California"},
+    )
+    assert call.data["query"] == "Hotel California"
+    assert call.data["operation"] == "play"
+
+
+def test_this_song_prefix_preserves_leading_the_in_title() -> None:
+    """Negative: a title that genuinely starts with "The" is preserved —
+    only the filler "this song" is stripped, not the title's "The"."""
+    call = build_voice_script_call(
+        "JellyfinAssistMediaPlay",
+        {"media": "this song The Truth"},
+    )
+    assert call.data["query"] == "The Truth"
+    assert call.data["operation"] == "play"
+
+
 def test_playlist_play_handler_calls_orchestrator_and_returns_speech(
     tmp_path: Path,
 ) -> None:

@@ -183,6 +183,10 @@ _BEGINNING_PREFIX_RE = re.compile(
     r"^(?:the\s+)?beginning\s+of\s+",
     re.IGNORECASE,
 )
+_MUSIC_NOUN_PREFIX_RE = re.compile(
+    r"^(?:this|the|that)\s+(?:song|track)\s+",
+    re.IGNORECASE,
+)
 
 
 class VoiceIntentValidationError(ValueError):
@@ -301,6 +305,11 @@ def build_voice_script_call(
 
     request_slot, media_type, operation = media_spec
     request = _required_clean_request(slots, request_slot)
+
+    # STT transcribes "play the song X" as "play this song X"; the "this"
+    # leaks past the dedicated song intent's "[the]" determiner into the
+    # generic MediaPlay wildcard, so strip the leading music-noun filler.
+    request = _MUSIC_NOUN_PREFIX_RE.sub("", request, 1).strip()
 
     # The generic add/play wildcards absorb "the playlist X" into the media
     # slot; re-route to the dedicated playlist intent before the beginning/
