@@ -369,6 +369,54 @@ def test_unqualified_play_request_does_not_use_playlist_type() -> None:
     assert call.data["operation"] == "play"
 
 
+def test_this_song_prefix_reroutes_media_play_to_audio_media_type() -> None:
+    """D1: "this song X" on the generic play wildcard reroutes to the
+    dedicated song intent so media_type is Audio, not a general search."""
+    call = build_voice_script_call(
+        "JellyfinAssistMediaPlay",
+        {"media": "this song X"},
+    )
+    assert call.data == {
+        "query": "X",
+        "artist": "",
+        "media_type": "Audio",
+        "media_player": "",
+        "operation": "play",
+    }
+
+
+def test_that_track_prefix_reroutes_media_add_to_audio_media_type() -> None:
+    """D1: "that track X" on the generic add wildcard reroutes to the
+    dedicated song intent so media_type is Audio, not a general search."""
+    call = build_voice_script_call(
+        "JellyfinAssistMediaAdd",
+        {"media": "that track X"},
+    )
+    assert call.data == {
+        "query": "X",
+        "artist": "",
+        "media_type": "Audio",
+        "media_player": "",
+        "operation": "add",
+    }
+
+
+def test_this_song_prefix_reroute_preserves_leading_the_in_title() -> None:
+    """D3: a title that genuinely starts with "The" is preserved — only the
+    filler "this song" is stripped, and media_type is Audio."""
+    call = build_voice_script_call(
+        "JellyfinAssistMediaPlay",
+        {"media": "this song The Truth"},
+    )
+    assert call.data == {
+        "query": "The Truth",
+        "artist": "",
+        "media_type": "Audio",
+        "media_player": "",
+        "operation": "play",
+    }
+
+
 def test_this_song_prefix_is_stripped_from_generic_media_play() -> None:
     """STT transcribes "play the song X" as "play this song X"; the
     leading music-noun filler must be stripped so query is just X."""

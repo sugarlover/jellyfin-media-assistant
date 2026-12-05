@@ -308,8 +308,17 @@ def build_voice_script_call(
 
     # STT transcribes "play the song X" as "play this song X"; the "this"
     # leaks past the dedicated song intent's "[the]" determiner into the
-    # generic MediaPlay wildcard, so strip the leading music-noun filler.
-    request = _MUSIC_NOUN_PREFIX_RE.sub("", request, 1).strip()
+    # generic MediaPlay wildcard. Re-route to the dedicated song intent so
+    # the resolver searches Audio (not a general catalog search) and strip
+    # the leading music-noun filler.
+    if intent_type in (INTENT_MEDIA_PLAY, INTENT_MEDIA_ADD) and _MUSIC_NOUN_PREFIX_RE.match(request):
+        intent_type = (
+            INTENT_MUSIC_SONG_PLAY
+            if intent_type == INTENT_MEDIA_PLAY
+            else INTENT_MUSIC_SONG_ADD
+        )
+        request_slot, media_type, operation = _MEDIA_REQUESTS[intent_type]
+        request = _MUSIC_NOUN_PREFIX_RE.sub("", request, 1).strip()
 
     # The generic add/play wildcards absorb "the playlist X" into the media
     # slot; re-route to the dedicated playlist intent before the beginning/
