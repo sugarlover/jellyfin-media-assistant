@@ -699,8 +699,9 @@ def test_b6_add_song_next_on_player_sentence_recognized() -> None:
     )
     import yaml
 
-    yaml_path = Path(
-        "/sources/jma-dev/custom_components/jellyfin_assist/"
+    yaml_path = (
+        Path(__file__).resolve().parents[2]
+        / "custom_components/jellyfin_assist/"
         "custom_sentences/en/jellyfin_assist_media.yaml"
     )
     with yaml_path.open() as f:
