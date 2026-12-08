@@ -37,6 +37,8 @@ INTENT_MUSIC_PLAYLIST_RESUME: Final = "JellyfinAssistMusicPlaylistResume"
 INTENT_MUSIC_PLAYLIST_ADD: Final = "JellyfinAssistMusicPlaylistAdd"
 INTENT_MUSIC_SONG_PLAY: Final = "JellyfinAssistMusicSongPlay"
 INTENT_MUSIC_SONG_ADD: Final = "JellyfinAssistMusicSongAdd"
+INTENT_MUSIC_GENRE_PLAY: Final = "JellyfinAssistMusicGenrePlay"
+INTENT_MUSIC_SONG_ADD_NEXT: Final = "JellyfinAssistMusicSongAddNext"
 INTENT_MUSIC_ARTIST_PLAY: Final = "JellyfinAssistMusicArtistPlay"
 INTENT_MUSIC_ARTIST_ADD: Final = "JellyfinAssistMusicArtistAdd"
 INTENT_MOVIE_PLAY: Final = "JellyfinAssistMoviePlay"
@@ -70,6 +72,8 @@ NATIVE_INTENT_TYPES: Final = (
     INTENT_MUSIC_PLAYLIST_ADD,
     INTENT_MUSIC_SONG_PLAY,
     INTENT_MUSIC_SONG_ADD,
+    INTENT_MUSIC_GENRE_PLAY,
+    INTENT_MUSIC_SONG_ADD_NEXT,
     INTENT_MUSIC_ARTIST_PLAY,
     INTENT_MUSIC_ARTIST_ADD,
     INTENT_MOVIE_PLAY,
@@ -104,6 +108,8 @@ INTENT_DESCRIPTIONS: Final[dict[str, str]] = {
     INTENT_MUSIC_PLAYLIST_ADD: "Add an existing Jellyfin music playlist to the queue.",
     INTENT_MUSIC_SONG_PLAY: "Play a specific Jellyfin song.",
     INTENT_MUSIC_SONG_ADD: "Add a specific Jellyfin song to the queue.",
+    INTENT_MUSIC_GENRE_PLAY: "Play a random set of Jellyfin songs of a named genre.",
+    INTENT_MUSIC_SONG_ADD_NEXT: "Insert a specific Jellyfin song next in the queue.",
     INTENT_MUSIC_ARTIST_PLAY: "Play available Jellyfin songs by a specific artist.",
     INTENT_MUSIC_ARTIST_ADD: "Add available Jellyfin songs by a specific artist to the queue.",
     INTENT_MOVIE_PLAY: "Play a specific Jellyfin movie.",
@@ -141,6 +147,8 @@ _MEDIA_REQUESTS: Final[dict[str, tuple[str, str | None, str]]] = {
     INTENT_MUSIC_PLAYLIST_ADD: ("playlist_request", "MusicPlaylist", "add"),
     INTENT_MUSIC_SONG_PLAY: ("song_request", "Audio", "play"),
     INTENT_MUSIC_SONG_ADD: ("song_request", "Audio", "add"),
+    INTENT_MUSIC_GENRE_PLAY: ("genre_request", "MusicGenre", "play"),
+    INTENT_MUSIC_SONG_ADD_NEXT: ("song_request", "Audio", "insert_next"),
     INTENT_MUSIC_ARTIST_PLAY: ("artist_request", "MusicArtist", "play"),
     INTENT_MUSIC_ARTIST_ADD: ("artist_request", "MusicArtist", "add"),
     INTENT_MOVIE_PLAY: ("movie_request", "Movie", "play"),
@@ -159,6 +167,7 @@ _SPLIT_ARTIST_INTENTS: Final = {
     INTENT_MUSIC_ALBUM_RESUME,
     INTENT_MUSIC_SONG_PLAY,
     INTENT_MUSIC_SONG_ADD,
+    INTENT_MUSIC_SONG_ADD_NEXT,
 }
 _EPISODE_TITLE_INTENTS: Final = {
     INTENT_EPISODE_TITLE_PLAY,
@@ -352,7 +361,7 @@ def build_voice_script_call(
 
     data: dict[str, Any] = {
         "query": request,
-        "media_player": _optional_text(slots, "media_player"),
+        "media_player": _requested_player(slots),
         "operation": operation,
     }
     if media_type is not None:

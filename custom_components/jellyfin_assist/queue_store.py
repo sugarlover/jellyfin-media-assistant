@@ -289,6 +289,50 @@ class NativeQueueStore:
                 )
             )
 
+    async def async_insert_next(self, player: str, item: Mapping[str, Any]) -> dict[str, Any]:
+        """Insert an item at the next-to-play position without starting playback.
+
+        Supported only when an active queue exists: a valid current item is
+        playing with a set ``current_index``. The item is inserted at
+        ``current_index + 1``.
+        Does NOT start playback, clear the queue, reset repeat settings,
+        alter ``history``, or change ``current_index``.
+        An empty or completed queue (no valid current item / ``current_index``)
+        is rejected gracefully and leaves ALL queue and playback state
+        unchanged.
+        """
+        normalized_item = _normalize_item(item)
+        async with self._lock:
+            state = self._state(player)
+            if (
+                state["current_index"] is None
+                or state["current"] is None
+                or not state["queue"]
+            ):
+                await self._save()
+                return _response(
+                    _payload(
+                        state,
+                        player,
+                        success=False,
+                        status="no_active_queue",
+                        message="There is no active queue. Please start playing music first.",
+                    )
+                )
+            insert_index = state["current_index"] + 1
+            state["queue"].insert(insert_index, normalized_item)
+            await self._save()
+            return _response(
+                _payload(
+                    state,
+                    player,
+                    status="inserted",
+                    message=f"Inserted {normalized_item['name']} next in the queue.",
+                    insert_index=insert_index,
+                    added=normalized_item,
+                )
+            )
+
     async def async_next(self, player: str) -> dict[str, Any]:
         async with self._lock:
             state = self._state(player)

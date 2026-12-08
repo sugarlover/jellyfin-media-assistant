@@ -64,8 +64,12 @@ PLAYER_RESOLUTION_OPERATIONS: Final = (
     "repeat_item_toggle",
     "repeat_queue_toggle",
     "resume",
+    "insert_next",
 )
-QUEUE_PLAYER_OPERATIONS: Final = frozenset(PLAYER_RESOLUTION_OPERATIONS[2:])
+# Queue-command operations are handled by async_queue_command; insert_next
+# (the final entry of PLAYER_RESOLUTION_OPERATIONS) is a media operation and
+# must be routed through async_media_orchestrator instead.
+QUEUE_PLAYER_OPERATIONS: Final = frozenset(PLAYER_RESOLUTION_OPERATIONS[2:-1])
 
 SERVICE_SEARCH: Final = "search"
 SERVICE_REFRESH_CATALOG: Final = "refresh_catalog"
@@ -103,6 +107,7 @@ MAX_QUERY_LENGTH: Final = 300
 MAX_CONTEXT_LENGTH: Final = 200
 MIN_YEAR: Final = 1800
 MAX_YEAR: Final = 3000
+GENRE_SONG_COUNT: Final = 50
 
 CACHE_DIRECTORY: Final = ".storage/jellyfin_assist"
 CACHE_FILENAME_PREFIX: Final = "catalog"

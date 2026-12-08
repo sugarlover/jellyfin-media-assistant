@@ -41,6 +41,7 @@ from ..matching.pipeline import (
     decide_search_ranking,
     rank_search_candidates,
 )
+from .genre_normalizer import normalize_genre_name
 from .items import (
     catalog_item_id,
     catalog_item_to_media_candidate,
@@ -243,6 +244,7 @@ class CatalogIndex:
         "_token_index",
         "_ngram_index",
         "_media_type_index",
+        "genre_index",
     )
 
     def __init__(
@@ -265,6 +267,7 @@ class CatalogIndex:
         token_index: dict[str, list[str]] = defaultdict(list)
         ngram_index: dict[str, list[str]] = defaultdict(list)
         media_type_index: dict[str, list[str]] = defaultdict(list)
+        genre_index: dict[str, set[str]] = defaultdict(set)
 
         for record in records:
             for profile in (record.profile, *record.alias_profiles):
@@ -277,6 +280,19 @@ class CatalogIndex:
             media_type = _normalize_media_type(record.candidate.media_type)
             if media_type is not None:
                 media_type_index[media_type].append(record.item_id)
+            # Amendment A3: genre_index is restricted to Audio media_type
+            # items only. Each raw genre name is canonicalized as a whole
+            # name by the isolated normalizer (no token splitting); empty
+            # or non-string genre entries are skipped.
+            if media_type == "audio":
+                raw_genres = record.item.get("Genres")
+                if isinstance(raw_genres, (list, tuple)):
+                    for genre in raw_genres:
+                        if not isinstance(genre, str):
+                            continue
+                        normalized = normalize_genre_name(genre)
+                        if normalized:
+                            genre_index[normalized].add(record.item_id)
 
         self._variant_index = {
             key: tuple(values) for key, values in variant_index.items()
@@ -285,6 +301,9 @@ class CatalogIndex:
         self._ngram_index = {key: tuple(values) for key, values in ngram_index.items()}
         self._media_type_index = {
             key: tuple(values) for key, values in media_type_index.items()
+        }
+        self.genre_index = {
+            key: set(values) for key, values in genre_index.items()
         }
 
     @property
@@ -437,6 +456,19 @@ class CatalogIndex:
         """Return one indexed record by Jellyfin ID."""
 
         return self._records_by_id.get(item_id)
+
+    def ids_for_genre(self, genre_norm: str) -> frozenset[str]:
+        """Return the Audio-only item IDs registered under ``genre_norm``.
+
+        The value is the normalized whole-name genre key produced by the
+        isolated normalizer (amendment A2).  The map is populated only from
+        Audio media_type records (amendment A3), so non-Audio items never
+        appear here.  An unknown key yields an empty frozenset.  Only IDs
+        are returned; the full item dicts for those IDs are reachable via
+        :meth:`get` and flow unchanged into downstream playback plans.
+        """
+
+        return frozenset(self.genre_index.get(genre_norm, ()))
 
     def _eligible_ids(self, context: MediaSearchContext) -> tuple[str, ...]:
         media_type = _normalize_media_type(context.media_type)

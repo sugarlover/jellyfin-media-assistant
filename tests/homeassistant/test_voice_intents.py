@@ -35,8 +35,8 @@ def run(coro: Any) -> Any:
 
 
 def test_native_intent_inventory_is_complete_and_described() -> None:
-    assert len(NATIVE_INTENT_TYPES) == 31
-    assert len(set(NATIVE_INTENT_TYPES)) == 31
+    assert len(NATIVE_INTENT_TYPES) == 33
+    assert len(set(NATIVE_INTENT_TYPES)) == 33
     assert set(NATIVE_INTENT_TYPES) == set(INTENT_DESCRIPTIONS)
     assert all(name.startswith("JellyfinAssist") for name in NATIVE_INTENT_TYPES)
 
@@ -911,3 +911,159 @@ def test_resume_album_handler_calls_orchestrator_and_returns_speech(
         "return_response": True,
         "context": context,
     }
+
+
+# ---------------------------------------------------------------------------
+# T4 A9' — registration completeness of both new intents
+#
+# INTENT_MUSIC_GENRE_PLAY and INTENT_MUSIC_SONG_ADD_NEXT must appear in ALL
+# FOUR places: NATIVE_INTENT_TYPES, INTENT_DESCRIPTIONS, _MEDIA_REQUESTS,
+# and the sentence YAML block.
+# ---------------------------------------------------------------------------
+
+
+def test_new_intents_registered_in_all_four_places() -> None:
+    """A9': both new intents present in NATIVE_INTENT_TYPES, INTENT_DESCRIPTIONS, _MEDIA_REQUESTS."""
+    from custom_components.jellyfin_assist.voice import (
+        INTENT_MUSIC_GENRE_PLAY,
+        INTENT_MUSIC_SONG_ADD_NEXT,
+    )
+
+    # NATIVE_INTENT_TYPES
+    assert INTENT_MUSIC_GENRE_PLAY in NATIVE_INTENT_TYPES
+    assert INTENT_MUSIC_SONG_ADD_NEXT in NATIVE_INTENT_TYPES
+
+    # INTENT_DESCRIPTIONS
+    assert INTENT_MUSIC_GENRE_PLAY in INTENT_DESCRIPTIONS
+    assert INTENT_MUSIC_SONG_ADD_NEXT in INTENT_DESCRIPTIONS
+    assert "genre" in INTENT_DESCRIPTIONS[INTENT_MUSIC_GENRE_PLAY].lower()
+    assert "insert" in INTENT_DESCRIPTIONS[INTENT_MUSIC_SONG_ADD_NEXT].lower()
+
+    # _MEDIA_REQUESTS
+    from custom_components.jellyfin_assist.voice import _MEDIA_REQUESTS
+    assert INTENT_MUSIC_GENRE_PLAY in _MEDIA_REQUESTS
+    assert INTENT_MUSIC_SONG_ADD_NEXT in _MEDIA_REQUESTS
+
+    # Correct (request_slot, media_type, operation) tuples
+    assert _MEDIA_REQUESTS[INTENT_MUSIC_GENRE_PLAY] == ("genre_request", "MusicGenre", "play")
+    assert _MEDIA_REQUESTS[INTENT_MUSIC_SONG_ADD_NEXT] == ("song_request", "Audio", "insert_next")
+
+
+def test_new_intents_present_in_sentence_yaml() -> None:
+    """A9': both new intents have sentence blocks in the YAML file."""
+    from pathlib import Path
+    yaml_path = Path(
+        "custom_components/jellyfin_assist/custom_sentences/en/jellyfin_assist_media.yaml"
+    )
+    text = yaml_path.read_text()
+    assert "JellyfinAssistMusicGenrePlay:" in text
+    assert "JellyfinAssistMusicSongAddNext:" in text
+
+
+# ---------------------------------------------------------------------------
+# T4 A1/A9' — build_voice_script_call resolution for both new intents
+# ---------------------------------------------------------------------------
+
+
+def test_genre_play_request_resolves_to_media_orchestrator() -> None:
+    """A1: INTENT_MUSIC_GENRE_PLAY resolves to media_orchestrator with MusicGenre + play."""
+    call = build_voice_script_call(
+        "JellyfinAssistMusicGenrePlay",
+        {
+            "genre_request": "  Jazz ",
+            "media_player": "media_player.example_chromecast",
+        },
+    )
+    assert call.service == "media_orchestrator"
+    assert call.domain == "jellyfin_assist"
+    assert call.data == {
+        "query": "Jazz",
+        "media_type": "MusicGenre",
+        "media_player": "media_player.example_chromecast",
+        "operation": "play",
+    }
+
+
+def test_song_add_next_request_resolves_to_media_orchestrator() -> None:
+    """A1: INTENT_MUSIC_SONG_ADD_NEXT resolves to media_orchestrator with Audio + insert_next."""
+    call = build_voice_script_call(
+        "JellyfinAssistMusicSongAddNext",
+        {
+            "song_request": "  Bullets ",
+            "media_player": "media_player.example_chromecast",
+        },
+    )
+    assert call.service == "media_orchestrator"
+    assert call.domain == "jellyfin_assist"
+    assert call.data == {
+        "query": "Bullets",
+        "artist": "",
+        "media_type": "Audio",
+        "media_player": "media_player.example_chromecast",
+        "operation": "insert_next",
+    }
+
+
+def test_song_add_next_without_player_still_routes_insert_next() -> None:
+    """A1: song_add_next without an explicit player still dispatches insert_next."""
+    call = build_voice_script_call(
+        "JellyfinAssistMusicSongAddNext",
+        {"song_request": "Bullets"},
+    )
+    assert call.service == "media_orchestrator"
+    assert call.data == {
+        "query": "Bullets",
+        "artist": "",
+        "media_type": "Audio",
+        "media_player": "",
+        "operation": "insert_next",
+    }
+
+
+# ---------------------------------------------------------------------------
+# T4 A11' — wildcard-collision + artist-qualified routing
+# ---------------------------------------------------------------------------
+
+
+def test_song_add_next_splits_artist_qualifier() -> None:
+    """A11': 'add the song X by Y next' splits the artist and routes to insert_next."""
+    call = build_voice_script_call(
+        "JellyfinAssistMusicSongAddNext",
+        {
+            "song_request": "Bullets by Creed",
+            "media_player": "media_player.example_chromecast",
+        },
+    )
+    assert call.service == "media_orchestrator"
+    assert call.data["query"] == "Bullets"
+    assert call.data["artist"] == "Creed"
+    assert call.data["media_type"] == "Audio"
+    assert call.data["operation"] == "insert_next"
+    assert call.data["media_player"] == "media_player.example_chromecast"
+
+
+def test_song_add_not_redirected_to_add_next() -> None:
+    """A11': a plain 'add the song X' (no 'next') stays on op=add, not insert_next."""
+    call = build_voice_script_call(
+        "JellyfinAssistMusicSongAdd",
+        {
+            "song_request": "Bullets",
+            "media_player": "media_player.example_chromecast",
+        },
+    )
+    assert call.service == "media_orchestrator"
+    assert call.data["operation"] == "add"
+    assert call.data["media_type"] == "Audio"
+    assert call.data["query"] == "Bullets"
+
+
+# ---------------------------------------------------------------------------
+# T4 A5 — services schema accepts "insert_next"
+# ---------------------------------------------------------------------------
+
+
+def test_player_resolution_operations_includes_insert_next() -> None:
+    """A5: PLAYER_RESOLUTION_OPERATIONS (the media_orchestrator schema's operation
+    constraint) must accept "insert_next"."""
+    from custom_components.jellyfin_assist.const import PLAYER_RESOLUTION_OPERATIONS
+    assert "insert_next" in PLAYER_RESOLUTION_OPERATIONS

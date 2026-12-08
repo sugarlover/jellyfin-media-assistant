@@ -228,6 +228,124 @@ def _episode_number(item: Mapping[str, Any], raw: Mapping[str, Any], *keys: str)
     return ""
 
 
+async def async_queue_insert_next_item(
+    hass: Any,
+    runtime: JellyfinAssistRuntime,
+    *,
+    item: Mapping[str, Any],
+    media_player: str,
+) -> dict[str, Any]:
+    """Insert a single item at the next-to-play position in the queue.
+
+    Deliberately distinct from :func:`async_queue_add_item`: it calls the
+    native ``insert_next`` operation on the queue store, which inserts at
+    ``current_index + 1`` (or index 0 when nothing is playing).  It does
+    NOT start playback, clear the queue, reset repeat settings, or alter
+    playlist-tracking state.
+    """
+    try:
+        require_playback_target(runtime.playback_targets, media_player)
+    except ValueError as err:
+        return {
+            "success": False,
+            "status": "invalid_playback_target",
+            "message": str(err),
+            "media_player": media_player,
+        }
+    normalized = dict(item)
+    item_id = _text(normalized.get("id"))
+    title = _text(normalized.get("name"))
+    media_type = _text(normalized.get("type"))
+    year = normalized.get("year", "")
+    player_name = _player_name(hass, media_player)
+    if not item_id:
+        return {
+            "success": False,
+            "status": "invalid_item",
+            "message": "The media item does not contain a Jellyfin ID.",
+            "speak": "I couldn't insert that media because it does not have a valid Jellyfin ID.",
+            "display": "I couldn't insert that media because it does not have a valid Jellyfin ID.",
+            "item": normalized,
+            "media_player": media_player,
+        }
+    if not title:
+        return {
+            "success": False,
+            "status": "invalid_item",
+            "message": "The media item does not contain a name.",
+            "speak": "I couldn't insert that media because its name is missing.",
+            "display": "I couldn't insert that media because its name is missing.",
+            "item": normalized,
+            "media_player": media_player,
+        }
+    artist = (
+        _text(normalized.get("artist_name"))
+        or _text(normalized.get("album_artist"))
+        or _text(normalized.get("artist"))
+    )
+    album = _text(normalized.get("album"))
+    series = (
+        _text(normalized.get("series_name"))
+        or _text(normalized.get("series"))
+    )
+    if media_type == "Audio":
+        season = episode = ""
+    else:
+        season = normalized.get("season", "")
+        episode = normalized.get("episode", "")
+    insert_result = await _queue_call(
+        runtime,
+        "insert_next",
+        player=media_player,
+        item={
+            "id": item_id,
+            "name": title,
+            "type": media_type,
+            "artist": artist,
+            "album": album,
+            "series": series,
+            "season": season,
+            "episode": episode,
+        },
+    )
+    insert_body = _body(insert_result)
+    insert_status = int(insert_result.get("status", 0) or 0)
+    if insert_status != 200 or not bool(insert_body.get("success", False)):
+        message = f"I found {title}, but I couldn't insert it next in the queue for {player_name}."
+        spoken = f"I found {title}, but I couldn't insert it next in the queue for {player_name}."
+        return {
+            "success": False,
+            "status": "insert_failed",
+            "message": message,
+            "speak": spoken,
+            "display": spoken,
+            "item": normalized,
+            "media_player": media_player,
+            "queue_http_status": insert_status,
+            "queue_response": insert_body,
+        }
+    display_title = f"{title} ({year})" if year not in (None, "") else title
+    spoken_title = f"{title} from {year}" if year not in (None, "") else title
+    message = f"Inserted {display_title} next in the queue for {player_name}."
+    return {
+        "success": True,
+        "status": "inserted",
+        "message": message,
+        "speak": f"Inserted {spoken_title} next in the queue for {player_name}.",
+        "display": f"Inserted {display_title} next in the queue for {player_name}.",
+        "item": normalized,
+        "item_id": item_id,
+        "item_name": title,
+        "item_type": media_type,
+        "item_year": year,
+        "media_player": media_player,
+        "queue_http_status": insert_status,
+        "queue_insert_status": _text(insert_body.get("status")),
+        "queue_after_count": int(insert_body.get("count", 0) or 0),
+        "queue_after_next": (insert_body.get("next") or {}).get("name", "") if isinstance(insert_body.get("next"), Mapping) else "",
+    }
+
+
 async def async_queue_add_item(
     hass: Any,
     runtime: JellyfinAssistRuntime,
@@ -363,4 +481,5 @@ __all__ = [
     "async_play_item",
     "async_prepare_play_session",
     "async_queue_add_item",
+    "async_queue_insert_next_item",
 ]

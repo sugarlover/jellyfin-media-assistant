@@ -438,3 +438,100 @@ def test_non_artist_records_are_not_grouped_by_provider_id() -> None:
 
     assert len(index.records) == 2
     assert index.logical_group_count == 0
+
+
+def _gitem(
+    item_id: str,
+    name: str,
+    media_type: str,
+    genres: list[str],
+    *,
+    artist: str | None = None,
+    album: str | None = None,
+) -> dict[str, object]:
+    """Build a Genres-bearing catalog item (T2 cache v2 output shape)."""
+
+    item: dict[str, object] = {
+        "Id": item_id,
+        "Name": name,
+        "Type": media_type,
+        "Genres": genres,
+    }
+    if artist is not None:
+        item["Artists"] = [artist]
+    if album is not None:
+        item["Album"] = album
+    return item
+
+
+def _genre_fixture() -> list[dict[str, object]]:
+    """A Genres-bearing fixture spanning Audio and non-Audio media types."""
+
+    return [
+        _gitem(
+            "song-a",
+            "Midnight Drive",
+            "Audio",
+            ["Hip-Hop"],
+            artist="Nova Nine",
+            album="Night Owls",
+        ),
+        _gitem(
+            "song-b",
+            "Static",
+            "Audio",
+            ["Hip-Hop", "Rap"],
+            artist="Nova Nine",
+            album="Night Owls",
+        ),
+        _gitem("movie-c", "Midnight Drive", "Movie", ["Hip-Hop"]),
+        _gitem("movie-d", "Static", "Movie", ["Rap"]),
+    ]
+
+
+def test_genre_index_is_built_at_load_from_genres_fixture() -> None:
+    index = CatalogIndex.build(_genre_fixture())
+
+    assert "hip-hop" in index.genre_index
+    assert set(index.genre_index["hip-hop"]) == {"song-a", "song-b"}
+    assert set(index.genre_index["rap"]) == {"song-b"}
+
+
+def test_ids_for_genre_returns_correct_audio_item_ids() -> None:
+    index = CatalogIndex.build(_genre_fixture())
+
+    assert index.ids_for_genre("hip-hop") == frozenset({"song-a", "song-b"})
+    assert index.ids_for_genre("rap") == frozenset({"song-b"})
+
+
+def test_ids_for_genre_excludes_non_audio_items() -> None:
+    index = CatalogIndex.build(_genre_fixture())
+
+    hip_hop_ids = index.ids_for_genre("hip-hop")
+    rap_ids = index.ids_for_genre("rap")
+    assert "movie-c" not in hip_hop_ids
+    assert "movie-d" not in rap_ids
+    # The genre map itself contains only Audio records.
+    assert "movie-c" not in index.genre_index["hip-hop"]
+    assert "movie-d" not in index.genre_index["rap"]
+
+
+def test_ids_for_genre_returns_empty_for_unknown_genre() -> None:
+    index = CatalogIndex.build(_genre_fixture())
+
+    assert index.ids_for_genre("ambient") == frozenset()
+
+
+def test_full_item_dict_is_preserved_for_returned_id() -> None:
+    index = CatalogIndex.build(_genre_fixture())
+    returned = index.ids_for_genre("hip-hop")
+
+    assert "song-a" in returned
+    record = index.get("song-a")
+    assert record is not None
+    item = record.item
+    assert item["Name"] == "Midnight Drive"
+    assert item["Artists"] == ["Nova Nine"]
+    assert item["Album"] == "Night Owls"
+    assert item["Genres"] == ["Hip-Hop"]
+    assert item["Type"] == "Audio"

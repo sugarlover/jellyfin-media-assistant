@@ -18,6 +18,7 @@ from custom_components.jellyfin_assist.orchestration import (
 )
 from custom_components.jellyfin_assist.runtime import JellyfinAssistRuntime
 from custom_components.jellyfin_assist.search import CatalogManager
+from custom_components.jellyfin_assist.search.catalog_index import CatalogIndex
 
 
 def run(coro: Any) -> Any:
@@ -599,3 +600,380 @@ def test_resume_pending_media_request_restores_full_request_context(tmp_path: Pa
     assert captured["series"] == "The Twilight Zone"
     assert captured["season"] == 1
     assert captured["episode"] == 1
+
+
+def test_music_genre_resolution_returns_random_song_set(tmp_path: Path, monkeypatch: Any) -> None:
+    """T4: MusicGenre resolution pulls songs from the catalog index."""
+    hass = FakeHass(tmp_path)
+    rt = runtime()
+
+    async def action(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "success": True,
+            "media_player": "media_player.example_chromecast",
+            "media_player_name": "Example Chromecast",
+            "query": "Rock",
+            "media_type": "MusicGenre",
+        }
+
+    async def execute_plan(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        plan = args[3] if len(args) > 3 else kwargs.get("playback_plan", [])
+        return {
+            "success": True,
+            "status": "playing",
+            "intent": "MusicGenre",
+            "playback_plan": plan,
+            "message": f"Playing {len(plan)} songs in Rock on Example Chromecast.",
+        }
+
+    monkeypatch.setattr(orchestration, "_action", action)
+    monkeypatch.setattr(orchestration, "_async_execute_playback_plan", execute_plan)
+
+    # Build the catalog index with genre-tagged songs via CatalogIndex.build.
+    # The genre index reads from record.item.get("Genres") for Audio items.
+    items = [
+        {
+            "Id": "s1",
+            "Name": "Song One",
+            "Type": "Audio",
+            "Artists": ["Rock Artist"],
+            "Genres": ["Rock"],
+        },
+        {
+            "Id": "s2",
+            "Name": "Song Two",
+            "Type": "Audio",
+            "Artists": ["Rock Artist 2"],
+            "Genres": ["Rock"],
+        },
+        {
+            "Id": "s3",
+            "Name": "Song Three",
+            "Type": "Audio",
+            "Artists": ["Rock Artist 3"],
+            "Genres": ["Rock", "Indie"],
+        },
+    ]
+    rt.catalog_manager._index = CatalogIndex.build(items)
+
+    from custom_components.jellyfin_assist.search.genre_normalizer import normalize_genre_name
+    genre_norm = normalize_genre_name("rock")
+    assert genre_norm == "rock"
+    assert len(rt.catalog_manager.index.ids_for_genre("rock")) == 3
+
+    result = run(
+        async_media_orchestrator(
+            hass,
+            rt,
+            query="Rock",
+            media_type="MusicGenre",
+            media_player="media_player.example_chromecast",
+        )
+    )
+
+    assert result["success"] is True
+    assert result["intent"] == "MusicGenre"
+    assert len(result["playback_plan"]) == 3
+    # B2: records are converted via normalize_jellyfin_item() → lowercase keys.
+    names = {item["name"] for item in result["playback_plan"]}
+    assert names == {"Song One", "Song Two", "Song Three"}
+
+
+def test_music_genre_resolution_no_matches(tmp_path: Path, monkeypatch: Any) -> None:
+    """T4: MusicGenre with an unknown genre returns a graceful failure."""
+    hass = FakeHass(tmp_path)
+    rt = runtime()
+
+    async def action(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "success": True,
+            "media_player": "media_player.example_chromecast",
+            "media_player_name": "Example Chromecast",
+            "query": "Nonexistent",
+            "media_type": "MusicGenre",
+        }
+
+    monkeypatch.setattr(orchestration, "_action", action)
+
+    # Build with only one Audio item under a different genre.
+    items = [
+        {
+            "Id": "s1",
+            "Name": "Song One",
+            "Type": "Audio",
+            "Artists": ["Jazz Artist"],
+            "Genres": ["Jazz"],
+        },
+    ]
+    rt.catalog_manager._index = CatalogIndex.build(items)
+
+    result = run(
+        async_media_orchestrator(
+            hass,
+            rt,
+            query="Nonexistent",
+            media_type="MusicGenre",
+            media_player="media_player.example_chromecast",
+        )
+    )
+
+    assert result["success"] is False
+    assert "genre" in result.get("status", "").lower()
+
+
+def test_orchestrator_insert_next_path_calls_async_queue_insert_next_item(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """T4: operation="insert_next" routes to async_queue_insert_next_item."""
+    hass = FakeHass(tmp_path, states=[FakeState("media_player.attic_tv", friendly_name="Attic TV")])
+    rt = runtime()
+
+    async def action(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        assert args[2] == "resolve_media_player"
+        return {"success": True, "media_player": "media_player.attic_tv", "media_player_name": "Attic TV", "query": "Creed"}
+
+    async def resolver(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        item = {"id": "song-1", "name": "Bullets", "type": "Audio", "artist_name": "Creed"}
+        return {"success": True, "status": "resolved", "intent": "Audio", "query": "Bullets", "jellyfin_id": "song-1", "item": item, "items": [item], "playback_plan": [item]}
+
+    calls: list[dict[str, Any]] = []
+    async def insert_next(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        calls.append(kwargs)
+        return {"success": True, "status": "inserted"}
+
+    monkeypatch.setattr(orchestration, "_action", action)
+    monkeypatch.setattr(orchestration, "async_resolve_media_intent", resolver)
+    monkeypatch.setattr(orchestration, "async_queue_insert_next_item", insert_next)
+
+    result = run(
+        async_media_orchestrator(
+            hass,
+            rt,
+            query="Bullets",
+            media_player="media_player.attic_tv",
+            operation="insert_next",
+            media_type="Audio",
+        )
+    )
+
+    # insert_next was called with the right item and player
+    assert len(calls) == 1
+    assert calls[0]["item"]["id"] == "song-1"
+    assert calls[0]["media_player"] == "media_player.attic_tv"
+    assert result["success"] is True
+    assert result["status"] == "inserted"
+    assert "Inserted" in result["message"]
+
+
+def test_music_genre_resolution_samples_50_distinct_songs(tmp_path: Path, monkeypatch: Any) -> None:
+    """A7: >=50 songs in a genre → exactly 50 distinct songs via SystemRandom().sample."""
+    hass = FakeHass(tmp_path)
+    rt = runtime()
+
+    async def action(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "success": True,
+            "media_player": "media_player.example_chromecast",
+            "media_player_name": "Example Chromecast",
+            "query": "Rock",
+            "media_type": "MusicGenre",
+        }
+
+    async def execute_plan(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        plan = args[3] if len(args) > 3 else kwargs.get("playback_plan", [])
+        return {
+            "success": True,
+            "status": "playing",
+            "intent": "MusicGenre",
+            "playback_plan": plan,
+            "message": f"Playing {len(plan)} songs in Rock on Example Chromecast.",
+        }
+
+    monkeypatch.setattr(orchestration, "_action", action)
+    monkeypatch.setattr(orchestration, "_async_execute_playback_plan", execute_plan)
+
+    # Build 60 songs under the "Rock" genre — more than the 50-song cap.
+    items = [
+        {
+            "Id": f"s{i:03d}",
+            "Name": f"Rock Song {i}",
+            "Type": "Audio",
+            "Artists": [f"Artist {i}"],
+            "Genres": ["Rock"],
+        }
+        for i in range(60)
+    ]
+    rt.catalog_manager._index = CatalogIndex.build(items)
+
+    result = run(
+        async_media_orchestrator(
+            hass,
+            rt,
+            query="Rock",
+            media_type="MusicGenre",
+            media_player="media_player.example_chromecast",
+        )
+    )
+
+    assert result["success"] is True
+    assert result["intent"] == "MusicGenre"
+    plan = result["playback_plan"]
+    # Exactly 50 songs, all distinct (no repeats).
+    assert len(plan) == 50
+    # B2: records are converted via normalize_jellyfin_item() → lowercase keys.
+    ids = [item["id"] for item in plan]
+    assert len(set(ids)) == 50
+    # All 50 ids come from the 60-song candidate pool.
+    candidate_ids = {f"s{i:03d}" for i in range(60)}
+    assert set(ids) <= candidate_ids
+
+
+def test_orchestrator_insert_next_failure_returns_error(tmp_path: Path, monkeypatch: Any) -> None:
+    """T4: insert_next failure surfaces a queue_insert_failed status."""
+    hass = FakeHass(tmp_path, states=[FakeState("media_player.attic_tv", friendly_name="Attic TV")])
+    rt = runtime()
+
+    async def action(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        assert args[2] == "resolve_media_player"
+        return {"success": True, "media_player": "media_player.attic_tv", "media_player_name": "Attic TV", "query": "Song"}
+
+    async def resolver(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        item = {"id": "s1", "name": "Song", "type": "Audio"}
+        return {"success": True, "status": "resolved", "intent": "Audio", "query": "Song", "jellyfin_id": "s1", "item": item, "items": [item], "playback_plan": [item]}
+
+    async def insert_next(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"success": False, "status": "queue_not_found", "message": "No queue found"}
+
+    monkeypatch.setattr(orchestration, "_action", action)
+    monkeypatch.setattr(orchestration, "async_resolve_media_intent", resolver)
+    monkeypatch.setattr(orchestration, "async_queue_insert_next_item", insert_next)
+
+    result = run(
+        async_media_orchestrator(
+            hass,
+            rt,
+            query="Song",
+            media_player="media_player.attic_tv",
+            operation="insert_next",
+            media_type="Audio",
+        )
+    )
+
+    assert result["success"] is False
+    assert result["status"] == "queue_insert_failed"
+    assert "could not insert" in result["message"]
+
+
+# ---------------------------------------------------------------------------
+# T4 A4' — insert_next guard invariants
+#
+# insert_next is a queue-write only: it must insert exactly one item and
+# touch nothing else — no playback, no queue clear, no repeat reset, no
+# session preparation. These guard tests pin that contract for BOTH the
+# direct path (operation == "insert_next") and the pending path
+# (pending_operation == "insert_next").
+# ---------------------------------------------------------------------------
+
+
+def test_direct_insert_next_guard_invariants(tmp_path: Path, monkeypatch: Any) -> None:
+    """A4' direct path: one insert, zero play/clear/repeat/prep calls."""
+    hass = FakeHass(tmp_path, states=[FakeState("media_player.attic_tv", friendly_name="Attic TV")])
+    rt = runtime()
+
+    async def action(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        assert args[2] == "resolve_media_player"
+        return {"success": True, "media_player": "media_player.attic_tv", "media_player_name": "Attic TV", "query": "Bullets"}
+
+    async def resolve_media_intent(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        item = {"id": "song-1", "name": "Bullets", "type": "Audio", "artist_name": "Creed"}
+        return {"success": True, "status": "resolved", "intent": "Audio", "query": "Bullets", "jellyfin_id": "song-1", "item": item, "items": [item], "playback_plan": [item]}
+
+    insert_calls: list[dict[str, Any]] = []
+    async def async_queue_insert_next_item(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        insert_calls.append(kwargs)
+        return {"success": True, "status": "inserted"}
+
+    # Everything insert_next must NOT touch. If any of these fire, the A4'
+    # guard is broken.
+    async def must_not_be_called(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise AssertionError(f"A4' violation: forbiten call {args[0]!r}")
+
+    monkeypatch.setattr(orchestration, "async_play_item", must_not_be_called)
+    monkeypatch.setattr(orchestration, "async_prepare_play_session", must_not_be_called)
+    monkeypatch.setattr(orchestration, "async_queue_add_item", must_not_be_called)
+
+    monkeypatch.setattr(orchestration, "_action", action)
+    monkeypatch.setattr(orchestration, "async_resolve_media_intent", resolve_media_intent)
+    monkeypatch.setattr(orchestration, "async_queue_insert_next_item", async_queue_insert_next_item)
+
+    result = run(
+        async_media_orchestrator(
+            hass,
+            rt,
+            query="Bullets",
+            media_player="media_player.attic_tv",
+            operation="insert_next",
+            media_type="Audio",
+        )
+    )
+
+    assert result["success"] is True
+    assert result["status"] == "inserted"
+    # Exactly one insert, with the right item and player.
+    assert len(insert_calls) == 1
+    assert insert_calls[0]["item"]["id"] == "song-1"
+    assert insert_calls[0]["media_player"] == "media_player.attic_tv"
+
+
+def test_pending_insert_next_guard_invariants(tmp_path: Path, monkeypatch: Any) -> None:
+    """A4' pending path: one insert, zero play/clear/repeat/prep calls."""
+    hass = FakeHass(tmp_path, states=[FakeState("media_player.attic_tv", friendly_name="Attic TV")])
+    rt = runtime()
+
+    # Seed a pending selection of operation "insert_next" with a pre-resolved
+    # item, mirroring the shape async_media_orchestrator stores on
+    # "no_match"/multiple-match resume.
+    item = {"id": "song-1", "name": "Bullets", "type": "Audio", "artist_name": "Creed"}
+    rt.pending_selection = {
+        "items": [item],
+        "item": item,
+        "query": "Bullets",
+        "operation": "insert_next",
+        "media_player": "media_player.attic_tv",
+        "media_type": "Audio",
+        "intent": "Audio",
+        "jellyfin_id": "song-1",
+    }
+
+    async def async_get_native_item(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        # The pending path re-fetches the selected item by id before routing.
+        return {"Id": "song-1", "Name": "Bullets", "Type": "Audio", "Artists": ["Creed"]}
+
+    insert_calls: list[dict[str, Any]] = []
+    async def async_queue_insert_next_item(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        insert_calls.append(kwargs)
+        return {"success": True, "status": "inserted"}
+
+    async def must_not_be_called(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise AssertionError(f"A4' violation: forbiten call {args[0]!r}")
+
+    monkeypatch.setattr(orchestration, "async_play_item", must_not_be_called)
+    monkeypatch.setattr(orchestration, "async_prepare_play_session", must_not_be_called)
+    monkeypatch.setattr(orchestration, "async_queue_add_item", must_not_be_called)
+
+    monkeypatch.setattr(orchestration, "async_get_native_item", async_get_native_item)
+    monkeypatch.setattr(orchestration, "async_queue_insert_next_item", async_queue_insert_next_item)
+
+    result = run(
+        async_play_pending_media(
+            hass,
+            rt,
+            selection=1,
+        )
+    )
+
+    assert result["success"] is True
+    assert result["status"] == "inserted"
+    assert len(insert_calls) == 1
+    assert insert_calls[0]["item"]["id"] == "song-1"
+    assert insert_calls[0]["media_player"] == "media_player.attic_tv"

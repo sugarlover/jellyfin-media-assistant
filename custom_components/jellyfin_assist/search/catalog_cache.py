@@ -26,7 +26,7 @@ from .catalog_loader import (
 )
 
 
-CATALOG_CACHE_SCHEMA_VERSION = 1
+CATALOG_CACHE_SCHEMA_VERSION = 2
 DEFAULT_MAX_CACHE_BYTES = 128 * 1024 * 1024
 
 # Raw Jellyfin responses may contain additional harmless metadata. Persist only
@@ -46,6 +46,7 @@ _CACHE_ITEM_FIELDS = frozenset(
         "Artists",
         "SeriesName",
         "SeriesId",
+        "Genres",
         "ParentId",
         "IndexNumber",
         "ParentIndexNumber",

@@ -20,6 +20,7 @@ from custom_components.jellyfin_assist.search import (
     catalog_request_groups,
     load_catalog_snapshot,
     normalize_catalog_media_types,
+    sanitize_catalog_item,
 )
 
 
@@ -191,6 +192,48 @@ def test_loader_rejects_mismatched_response_request() -> None:
 
     with pytest.raises(CatalogPageResponseError, match="does not match"):
         run(load_catalog_snapshot(fetch, item_types=["Movie"]))
+
+
+def test_genres_bearing_fixture_survives_sanitization_with_genres_intact() -> None:
+    item: Mapping[str, Any] = {
+        "Id": "song-genres",
+        "Name": "One",
+        "Type": "Audio",
+        "Genres": ["Hip-Hop", "rap"],
+        "Path": "/private/media/one.mp3",
+    }
+
+    sanitized = sanitize_catalog_item(item)
+
+    assert sanitized == {
+        "Id": "song-genres",
+        "Name": "One",
+        "Type": "Audio",
+        "Genres": ["Hip-Hop", "rap"],
+    }
+    assert sanitized["Genres"] == ["Hip-Hop", "rap"]
+
+
+def test_cache_build_preserves_genres_for_downstream_indexing() -> None:
+    async def fetch(request: CatalogPageRequest) -> CatalogPage:
+        return page(
+            request,
+            [
+                {
+                    "Id": "song-genres",
+                    "Name": "One",
+                    "Type": "Audio",
+                    "Genres": ["Hip-Hop", "rap"],
+                },
+            ],
+            total=1,
+        )
+
+    snapshot = run(load_catalog_snapshot(fetch, item_types=["Audio"]))
+    index = CatalogIndex.build(snapshot.items)
+
+    assert index.records[0].item["Genres"] == ["Hip-Hop", "rap"]
+    assert index.records[0].item_id == "song-genres"
 
 
 def test_snapshot_builds_local_index_that_resolves_bubba() -> None:

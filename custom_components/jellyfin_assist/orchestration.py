@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 import logging
+import random
 import re
 import time
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 from .const import (
     ATTR_CONFIG_ENTRY_ID,
     DOMAIN,
+    GENRE_SONG_COUNT,
     QUEUE_PLAYER_OPERATIONS,
     SERVICE_GET_ALBUM_TRACKS,
     SERVICE_GET_ARTIST_TRACKS,
@@ -25,7 +27,12 @@ from .const import (
     SERVICE_SEARCH_SERIES,
 )
 from .item_lookup import async_get_native_item
-from .media_actions import async_play_item, async_prepare_play_session, async_queue_add_item
+from .media_actions import (
+    async_play_item,
+    async_prepare_play_session,
+    async_queue_add_item,
+    async_queue_insert_next_item,
+)
 from .queue_control import async_queue_command
 from .runtime import JellyfinAssistRuntime
 from .series_selection import select_generic_series_episodes
@@ -1477,6 +1484,54 @@ async def _async_execute_playback_plan(
             add_results=add_results,
         )
 
+    if operation == "insert_next":
+        insert_results: list[dict[str, Any]] = []
+        for item in playback_plan:
+            insert_result = await async_queue_insert_next_item(
+                hass,
+                runtime,
+                item=item,
+                media_player=media_player,
+            )
+            insert_results.append(insert_result)
+            if not insert_result.get("success", False):
+                message = (
+                    f"I found {_text(item.get('name')) or 'the requested media'}, but I could not insert it "
+                    f"next in the queue for {media_player_name}."
+                )
+                return _base_result(
+                    success=False,
+                    status="queue_insert_failed",
+                    operation="insert_next",
+                    intent=resolver.get("intent"),
+                    query=query,
+                    message=message,
+                    jellyfin_id=item.get("id"),
+                    item=item,
+                    items=resolver.get("items", []),
+                    playback_plan=playback_plan,
+                    media_player=media_player,
+                    insert_results=insert_results,
+                )
+        one_item = playback_plan[0] if len(playback_plan) == 1 else None
+        timer.log("playback_strategy")
+        timer.log("response_build")
+        return _base_result(
+            success=True,
+            status="inserted",
+            operation="insert_next",
+            intent=resolver.get("intent"),
+            query=query,
+            message=f"Inserted {_text(one_item.get('name')) or 'the requested media'} next in the queue for {media_player_name}.",
+            jellyfin_id=one_item.get("id") if one_item else None,
+            item=one_item,
+            items=resolver.get("items", []),
+            playback_plan=playback_plan,
+            media_player=media_player,
+            media_player_name=media_player_name,
+            insert_results=insert_results,
+        )
+
     session = await async_prepare_play_session(hass, runtime, media_player=media_player)
     if not session.get("success", False):
         message = f"I resolved the media request, but I could not reset the repeat settings for {media_player_name}."
@@ -1614,13 +1669,17 @@ async def async_media_orchestrator(
 ) -> dict[str, Any]:
     """Resolve a media request, manage the queue, and play or add its plan."""
 
+    timer = _StageTimer()
+    requested_operation = _text(operation).lower() or "play"
+
     # This is not a playlist play/resume: clear the playlist queue origin so
     # the completion hook (card 2) stays a silent no-op for the album and
     # native-queue paths that follow.
-    runtime.queued_playlist_id = None
+    # B4: preserve playlist tracking for insert_next requests (including
+    # unsuccessful resolutions) — the playlist_id should survive.
+    if requested_operation != "insert_next":
+        runtime.queued_playlist_id = None
 
-    timer = _StageTimer()
-    requested_operation = _text(operation).lower() or "play"
     requested_player = _text(media_player)
     requested_display = _text(media_player_display_name)
     resolution = await _action(
@@ -1740,6 +1799,118 @@ async def async_media_orchestrator(
             media_player=resolved_player,
         )
     # --- end dedicated playlist branch -------------------------------------------
+
+    # --- MusicGenre branch (T4) ----------------------------------------------------
+    # "Play X genre music" resolves via the genre index (T3) and builds a
+    # 50-song random playback plan. This is a normal play path (clear +
+    # queue + play), NOT an insert-next path.
+    if resolved_media_type == "MusicGenre":
+        from .search.genre_normalizer import normalize_genre_name
+
+        genre_norm = normalize_genre_name(resolved_query)
+        if not genre_norm:
+            return _base_result(
+                success=False,
+                status="genre_not_found",
+                operation=requested_operation,
+                intent="MusicGenre",
+                query=resolved_query,
+                message=f'I could not find the genre "{resolved_query}".',
+                media_player=resolved_player,
+            )
+
+        if runtime.catalog_manager.index is None:
+            return _base_result(
+                success=False,
+                status="not_found",
+                operation=requested_operation,
+                intent="MusicGenre",
+                query=resolved_query,
+                message=f'The catalog is not available; no songs found for the genre "{resolved_query}".',
+                media_player=resolved_player,
+            )
+
+        genre_ids = runtime.catalog_manager.index.ids_for_genre(genre_norm)
+        if not genre_ids:
+            return _base_result(
+                success=False,
+                status="genre_empty",
+                operation=requested_operation,
+                intent="MusicGenre",
+                query=resolved_query,
+                message=f'There are no songs in Jellyfin for the genre "{resolved_query}".',
+                media_player=resolved_player,
+            )
+
+        # Fetch full records by id, preserving metadata.
+        song_ids = list(genre_ids)  # frozenset → plain sequence
+        songs: list[dict[str, Any]] = []
+        for song_id in song_ids:
+            record = runtime.catalog_manager.index.get(song_id)
+            if record is not None:
+                songs.append(normalize_jellyfin_item(record.item))
+
+        if not songs:
+            return _base_result(
+                success=False,
+                status="genre_empty",
+                operation=requested_operation,
+                intent="MusicGenre",
+                query=resolved_query,
+                message=f'There are no playable songs in Jellyfin for the genre "{resolved_query}".',
+                media_player=resolved_player,
+            )
+
+        # Build the 50-song playback plan.
+        rng = random.SystemRandom()
+        if len(songs) >= GENRE_SONG_COUNT:
+            selected = rng.sample(songs, GENRE_SONG_COUNT)
+        else:
+            selected = list(songs)
+            rng.shuffle(selected)
+
+        resolver = _base_result(
+            success=True,
+            status="resolved",
+            operation="resolve",
+            intent="MusicGenre",
+            query=resolved_query,
+            message=f"Found {len(selected)} songs in {resolved_query}.",
+            jellyfin_id=None,
+            item=None,
+            items=selected,
+            playback_plan=selected,
+            media_type="MusicGenre",
+        )
+        timer.log("catalog_search")
+
+        raw_plan = [dict(item) for item in resolver.get("playback_plan", []) if isinstance(item, Mapping)]
+        if not raw_plan:
+            return _base_result(
+                success=False,
+                status="empty_playback_plan",
+                operation=requested_operation,
+                intent="MusicGenre",
+                query=resolved_query,
+                message="There are no songs available to play.",
+                media_player=resolved_player,
+            )
+
+        playback_plan = await _normalize_playback_plan(runtime, raw_plan)
+        timer.log("resolve")
+
+        return await _async_execute_playback_plan(
+            hass,
+            runtime,
+            resolver,
+            playback_plan,
+            operation="play",
+            media_player=resolved_player,
+            media_player_name=resolved_player_name,
+            context=context,
+            start_position_ticks=start_position_ticks,
+        )
+    # --- end MusicGenre branch -----------------------------------------------------
 
     # "Resume" re-uses the existing album search/resolution pipeline (D4/D6):
     # resolve the requested album to a Jellyfin id, then delegate to the
@@ -1961,18 +2132,23 @@ async def async_play_pending_media(
 ) -> dict[str, Any]:
     """Resume one pending multiple-match request by selection number."""
 
-    # Not a playlist play/resume; clear the origin (any container the
-    # selection resolves to re-enters ``async_media_orchestrator``, which
-    # clears it again).
-    runtime.queued_playlist_id = None
-
     pending = runtime.pending_selection if isinstance(runtime.pending_selection, Mapping) else {}
     pending_items_raw = pending.get("items", []) if isinstance(pending, Mapping) else []
     pending_items = [dict(item) for item in pending_items_raw if isinstance(item, Mapping)] if isinstance(pending_items_raw, list) else []
     pending_player = _text(pending.get("media_player")) if isinstance(pending, Mapping) else ""
     pending_operation = _text(pending.get("operation")).lower() if isinstance(pending, Mapping) else "play"
-    if pending_operation not in {"play", "add", "resume"}:
+    if pending_operation not in {"play", "add", "resume", "insert_next"}:
         pending_operation = "play"
+
+    # Not a playlist play/resume: clear the origin so the completion hook
+    # stays a silent no-op for the album/native-queue paths. B4: preserve
+    # the playlist origin for insert_next requests (including unsuccessful
+    # resolutions) — the pending branch calls
+    # ``async_queue_insert_next_item`` directly and never re-enters
+    # ``async_media_orchestrator``, so its ``:1680`` guard is bypassed;
+    # clear here only when the pending operation is not insert_next.
+    if pending_operation != "insert_next":
+        runtime.queued_playlist_id = None
     pending_query = _text(pending.get("query")) if isinstance(pending, Mapping) else ""
     pending_intent = _text(pending.get("intent")) if isinstance(pending, Mapping) else ""
     try:
@@ -2235,6 +2411,44 @@ async def async_play_pending_media(
             playback_plan=playback_plan,
             media_player=pending_player,
             queue_response=response,
+        )
+
+    if pending_operation == "insert_next":
+        insert_result = await async_queue_insert_next_item(
+            hass,
+            runtime,
+            item=item,
+            media_player=pending_player,
+        )
+        if not insert_result.get("success", False):
+            message = f"I found {selected_name}, but I could not insert it next in the queue."
+            return _base_result(
+                success=False,
+                status="queue_insert_failed",
+                operation="insert_next",
+                intent=selected_type,
+                query=pending_query or None,
+                message=message,
+                jellyfin_id=selected_id,
+                item=item,
+                items=[item],
+                playback_plan=playback_plan,
+                media_player=pending_player,
+            )
+        runtime.pending_selection = None
+        message = f"Inserted {selected_name} next in the queue for {_state_friendly_name(hass, pending_player)}."
+        return _base_result(
+            success=True,
+            status="inserted",
+            operation="insert_next",
+            intent=selected_type,
+            query=pending_query or None,
+            message=message,
+            jellyfin_id=selected_id,
+            item=item,
+            items=[item],
+            playback_plan=playback_plan,
+            media_player=pending_player,
         )
 
     session = await async_prepare_play_session(hass, runtime, media_player=pending_player)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -12,8 +13,11 @@ from custom_components.jellyfin_assist.search import (
     CatalogCacheDocument,
     CatalogCacheStore,
     CatalogCacheValidationError,
+    CatalogDataSource,
+    CatalogIndex,
     CatalogLoadStopReason,
     CatalogLoadedPage,
+    CatalogManager,
     CatalogPageRequest,
     CatalogSnapshot,
     catalog_cache_filename,
@@ -195,3 +199,119 @@ def test_failed_atomic_replace_preserves_previous_cache(
 
     assert path.read_bytes() == original
     assert list(tmp_path.glob(".*.tmp")) == []
+
+
+def _run(coro):
+    return asyncio.run(coro)
+
+
+def _v1_document_payload() -> dict:
+    return {
+        "schema_version": 1,
+        "identity": "server:user",
+        "created_at": 1000.0,
+        "snapshot": {
+            "requested_types": ["Movie"],
+            "items": [
+                {
+                    "Id": "movie-1",
+                    "Name": "Bubba Ho-tep",
+                    "Type": "Movie",
+                    "ProductionYear": 2002,
+                },
+            ],
+            "pages": [],
+            "raw_item_count": 1,
+            "duplicate_item_count": 0,
+            "missing_id_count": 0,
+            "server_overflow_item_count": 0,
+            "stop_reason": "complete",
+        },
+    }
+
+
+def test_v1_document_is_rejected_and_initialize_triggers_refresh(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "catalog.json"
+    path.write_text(
+        json.dumps(_v1_document_payload(), sort_keys=True),
+        encoding="utf-8",
+    )
+
+    store = CatalogCacheStore(path)
+    with pytest.raises(CatalogCacheValidationError, match="schema version"):
+        store.load(expected_identity="server:user", expected_types=["Movie"])
+
+    calls = 0
+
+    async def loader() -> CatalogSnapshot:
+        nonlocal calls
+        calls += 1
+        return snapshot()
+
+    catalog = CatalogManager(
+        snapshot_loader=loader,
+        requested_types=["Movie"],
+        cache_identity="server:user",
+        cache_store=store,
+        clock=lambda: 2000.0,
+    )
+    diagnostics = _run(catalog.async_initialize())
+
+    assert calls == 1
+    assert diagnostics.source is CatalogDataSource.REFRESH
+    assert diagnostics.available is True
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    assert payload["schema_version"] == CATALOG_CACHE_SCHEMA_VERSION
+
+
+def test_genres_bearing_v2_document_loads_and_index_can_read_genres(
+    tmp_path: Path,
+) -> None:
+    store = CatalogCacheStore(tmp_path / "catalog.json")
+    request = CatalogPageRequest(item_types=("Audio",), start_index=0, limit=500)
+    store.write(
+        CatalogCacheDocument(
+            identity="server:user",
+            created_at=1500.0,
+            snapshot=CatalogSnapshot(
+                requested_types=("Audio",),
+                items=(
+                    {
+                        "Id": "song-genres",
+                        "Name": "One",
+                        "Type": "Audio",
+                        "Genres": ["Hip-Hop", "rap"],
+                    },
+                ),
+                pages=(
+                    CatalogLoadedPage(
+                        request=request,
+                        returned_count=1,
+                        accepted_count=1,
+                        total_record_count=1,
+                    ),
+                ),
+                raw_item_count=1,
+                duplicate_item_count=0,
+                missing_id_count=0,
+                server_overflow_item_count=0,
+                stop_reason=CatalogLoadStopReason.COMPLETE,
+            ),
+        )
+    )
+
+    catalog = CatalogManager(
+        snapshot_loader=lambda: (_ for _ in ()).throw(AssertionError("not called")),
+        requested_types=["Audio"],
+        cache_identity="server:user",
+        cache_store=store,
+        clock=lambda: 2000.0,
+    )
+    loaded = _run(catalog.async_initialize())
+
+    assert loaded.source is CatalogDataSource.CACHE
+    index = CatalogIndex.build(catalog.snapshot.items)
+    assert index.records[0].item["Genres"] == ["Hip-Hop", "rap"]
+    assert index.records[0].item_id == "song-genres"

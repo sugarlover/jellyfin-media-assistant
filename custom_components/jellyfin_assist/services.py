@@ -293,7 +293,7 @@ MEDIA_ORCHESTRATOR_SCHEMA = vol.Schema(
         vol.Required(ATTR_QUERY): cv.string,
         vol.Optional(ATTR_MEDIA_PLAYER): cv.string,
         vol.Optional(ATTR_MEDIA_PLAYER_NAME): cv.string,
-        vol.Optional(ATTR_OPERATION, default="play"): vol.In(("play", "add", "resume")),
+        vol.Optional(ATTR_OPERATION, default="play"): vol.In(("play", "add", "resume", "insert_next")),
         vol.Optional(ATTR_MEDIA_TYPE): cv.string,
         vol.Optional(ATTR_ARTIST): cv.string,
         vol.Optional(ATTR_YEAR): object,

@@ -210,6 +210,31 @@ intents:
           - "(add|queue) [the] song {song_request}"
 
 
+  JellyfinAssistMusicSongAddNext:
+    data:
+      - sentences:
+          # Insert a specific song at the next-to-play position in the queue.
+          # The "next" qualifier distinguishes this from the plain add intent.
+          - "add [the] song {song_request} next (to|on) {media_player}'s queue"
+          - "add [the] song {song_request} next in the queue"
+          - "queue [the] song {song_request} next (on|to) {media_player}"
+          - "add [the] song {song_request} next on {media_player_request}"
+          - "(add|queue) [the] song {song_request} next"
+
+
+  JellyfinAssistMusicGenrePlay:
+    data:
+      - sentences:
+          # Play a random set of songs from a named genre.
+          # The genre_request wildcard carries the genre name.
+          - "(play|put on|start) [some] {genre_request} (music|songs|tracks) on {media_player}"
+          - "(play|put on|start) [some] {genre_request} (music|songs|tracks)"
+          - "(play|put on|start) (music|songs|tracks) (in|of|for) [the] genre {genre_request} on {media_player}"
+          - "(play|put on|start) (music|songs|tracks) (in|of|for) [the] genre {genre_request}"
+          - "(play|put on|start) [the] genre {genre_request} on {media_player}"
+          - "(play|put on|start) [the] genre {genre_request}"
+
+
   JellyfinAssistMusicArtistPlay:
     data:
       - sentences:
@@ -382,6 +407,9 @@ lists:
     wildcard: true
 
   song_request:
+    wildcard: true
+
+  genre_request:
     wildcard: true
 
   artist_request:

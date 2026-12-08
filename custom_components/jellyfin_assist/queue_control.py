@@ -561,6 +561,36 @@ async def async_repeat_set(hass: Any, runtime: JellyfinAssistRuntime, *, media_p
     return _common_result(success=False, status="invalid_repeat_mode", operation="repeat", intent="QueueRepeat", message=message, media_player=media_player, response=response, snapshot=snap, item=snap["current_item"], enabled=False, previous_enabled=False)
 
 
+async def async_insert_next_command(
+    hass: Any,
+    runtime: JellyfinAssistRuntime,
+    *,
+    media_player: str,
+    item: Mapping[str, Any],
+) -> dict[str, Any]:
+    name = _player_name(hass, media_player)
+    response = await _queue_call(runtime, "insert_next", player=media_player, item=item)
+    body = _body(response)
+    if int(response.get("status", 0) or 0) != 200 or not bool(body.get("success", False)):
+        message = f"I couldn't insert {_text(item.get('name'))} next in the queue for {name}."
+        result = _common_result(
+            success=False, status="insert_failed", operation="insert_next",
+            intent="MusicSongAddNext", message=message, media_player=media_player,
+            response=response, snapshot=_snapshot(body), item=item,
+        )
+        result["speak"] = f"I couldn't insert {_text(item.get('name'))} next in the queue for {name}."
+        return result
+    snap = _snapshot(body)
+    desc = _description(item, include_album=False)
+    message = f"Inserted {desc} next in the queue for {name}."
+    return _common_result(
+        success=True, status="inserted", operation="insert_next",
+        intent="MusicSongAddNext", message=message, media_player=media_player,
+        response=response, snapshot=snap, item=item,
+        insert_index=int(body.get("insert_index", 0) or 0),
+    )
+
+
 async def async_execute_queue_operation(hass: Any, runtime: JellyfinAssistRuntime, *, operation: str, media_player: str) -> dict[str, Any]:
     dispatch = {
         "queue_next": async_queue_next_command,

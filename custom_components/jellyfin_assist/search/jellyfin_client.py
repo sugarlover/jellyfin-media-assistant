@@ -141,7 +141,7 @@ class JellyfinCatalogClient:
                 "StartIndex": str(request.start_index),
                 "Limit": str(request.limit),
                 "Fields": (
-                    "Album,AlbumArtist,Artists,IndexNumber,OriginalTitle,"
+                    "Album,AlbumArtist,Artists,Genres,IndexNumber,OriginalTitle,"
                     "ParentId,ParentIndexNumber,ProductionYear,ProviderIds,SeriesId,"
                     "SeriesName,SortName"
                 ),
