@@ -213,13 +213,15 @@ intents:
   JellyfinAssistMusicSongAddNext:
     data:
       - sentences:
-          # Insert a specific song at the next-to-play position in the queue.
-          # The "next" qualifier distinguishes this from the plain add intent.
-          - "add [the] song {song_request} next (to|on) {media_player}'s queue"
-          - "add [the] song {song_request} next in the queue"
-          - "queue [the] song {song_request} next (on|to) {media_player}"
-          - "add [the] song {song_request} next on {media_player_request}"
-          - "(add|queue) [the] song {song_request} next"
+          # Insert a specific song at the front of the queue so it plays
+          # immediately after the current track. The trigger is now
+          # "insert"; the former add-songs sentence patterns are RETIRED
+          # (replaced by the "insert" trigger above).
+          - "insert [the] song {song_request} (in|on|to) {media_player}'s queue"
+          - "insert [the] song {song_request} in the queue"
+          - "insert [the] song {song_request} (in|on|to) {media_player}"
+          - "insert [the] song {song_request} on {media_player_request}"
+          - "insert [the] song {song_request}"
 
 
   JellyfinAssistMusicGenrePlay:
