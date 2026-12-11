@@ -90,6 +90,52 @@ def genre_catalog_items() -> tuple[dict[str, Any], ...]:
     )
 
 
+def structured_catalog_items() -> tuple[dict[str, Any], ...]:
+    """Fixture for the Card 1R structured-discovery tool tests.
+
+    Several Science Fiction movies (so a genre+media_type call is meaningful),
+    a Series with the variant genre name, and an Audio song, all carrying a
+    ProductionYear so the year filter has real data.
+    """
+    return (
+        {
+            "Id": "movie-sf-1",
+            "Name": "Arrival",
+            "Type": "Movie",
+            "Genres": ["Science Fiction", "Drama"],
+            "ProductionYear": 2016,
+        },
+        {
+            "Id": "movie-sf-2",
+            "Name": "Solaris",
+            "Type": "Movie",
+            "Genres": ["Science Fiction"],
+            "ProductionYear": 1968,
+        },
+        {
+            "Id": "movie-sf-3",
+            "Name": "Matrix",
+            "Type": "Movie",
+            "Genres": ["Science Fiction", "Action"],
+            "ProductionYear": 1999,
+        },
+        {
+            "Id": "series-sf-1",
+            "Name": "Battlestar",
+            "Type": "Series",
+            "Genres": ["Sci-Fi & Fantasy"],
+            "ProductionYear": 2004,
+        },
+        {
+            "Id": "song-rock-1",
+            "Name": "Rock Anthem",
+            "Type": "Audio",
+            "Genres": ["Rock"],
+            "ProductionYear": 1975,
+        },
+    )
+
+
 def patched_validate(monkeypatch: pytest.MonkeyPatch) -> None:
     async def validate(self: Any, user_id: str) -> JellyfinConnectionInfo:
         return connection_info()
@@ -292,3 +338,118 @@ def test_discover_tool_requires_query(
     assert result["available"] is True
     assert result["error"] == "query is required"
     assert result["items"] == []
+
+
+# --- Card 1R: structured catalog discovery through the registered tool. ---
+
+
+def test_discover_tool_structured_genre_filter_returns_real_ids(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mirrors the failed live gate: a genre-style call now returns real IDs."""
+    hass, runtime, entry = setup_entry(
+        tmp_path,
+        monkeypatch,
+        items=structured_catalog_items(),
+        options={"enable_ai_tools": True},
+    )
+
+    tool = discover_tool(registered_api(hass))
+    result = run(
+        tool.async_call(
+            hass,
+            ToolInput(
+                JMA_DISCOVER_TOOL_NAME,
+                {
+                    "query": "Sci-Fi movies",
+                    "genre": "Sci-Fi",
+                    "media_type": "movie",
+                    "limit": 5,
+                },
+            ),
+            LLMContext(),
+        )
+    )
+
+    assert result["available"] is True
+    # Structured path reports its own honest similarity and echoes filters.
+    assert result["similarity"] == "genre_filter"
+    assert result["filters"] == {"genre": "Sci-Fi", "media_type": "movie"}
+    # Query is echoed for context, not title-matched.
+    assert result["query"] == "Sci-Fi movies"
+    assert 0 < result["count"] <= 5
+    ids = {item["id"] for item in result["items"]}
+    assert ids <= {"movie-sf-1", "movie-sf-2", "movie-sf-3"}
+    # Never fabricate: every returned id resolves in the live catalog index.
+    index = entry.runtime_data.catalog_manager.index
+    assert index is not None
+    assert all(index.get(item_id) is not None for item_id in ids)
+    for item in result["items"]:
+        assert set(item) == {"id", "name", "type", "genre", "year"}
+        assert item["type"] == "Movie"
+        assert isinstance(item["year"], int)
+
+
+def test_discover_tool_structured_media_type_only_reports_exact_filter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    hass, _runtime, _entry = setup_entry(
+        tmp_path,
+        monkeypatch,
+        items=structured_catalog_items(),
+        options={"enable_ai_tools": True},
+    )
+
+    tool = discover_tool(registered_api(hass))
+    result = run(
+        tool.async_call(
+            hass,
+            ToolInput(JMA_DISCOVER_TOOL_NAME, {"media_type": "audio"}),
+            LLMContext(),
+        )
+    )
+
+    assert result["available"] is True
+    # No genre filter -> exact_filter similarity, not genre_filter.
+    assert result["similarity"] == "exact_filter"
+    assert result["filters"] == {"media_type": "audio"}
+    assert {item["id"] for item in result["items"]} == {"song-rock-1"}
+
+
+def test_discover_tool_coerces_malformed_args_without_raising(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """HA dispatches tools without validating parameters; coerce, never raise."""
+    hass, _runtime, _entry = setup_entry(
+        tmp_path,
+        monkeypatch,
+        items=structured_catalog_items(),
+        options={"enable_ai_tools": True},
+    )
+
+    tool = discover_tool(registered_api(hass))
+    result = run(
+        tool.async_call(
+            hass,
+            ToolInput(
+                JMA_DISCOVER_TOOL_NAME,
+                {
+                    "genre": "Sci-Fi",
+                    "media_type": "movie",
+                    "year": "not-a-year",  # invalid -> dropped, not a filter
+                    "limit": "xyz",  # invalid -> default
+                },
+            ),
+            LLMContext(),
+        )
+    )
+
+    assert isinstance(result, dict)
+    assert result["available"] is True
+    # The invalid year is ignored and the invalid limit falls back to the
+    # default, so all three Science Fiction movies are still returned.
+    assert result["count"] == 3
+    assert all(item["type"] == "Movie" for item in result["items"])

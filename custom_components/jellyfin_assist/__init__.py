@@ -83,16 +83,36 @@ def _register_ai_tools(hass: Any, entry: Any, behavior: Any) -> Callable[[], Non
         JMA_AI_API_NAME,
         JMA_AI_API_PROMPT,
         JMA_DISCOVER_DESCRIPTION,
+        JMA_DISCOVER_MAX_ITEMS,
+        JMA_DISCOVER_MEDIA_TYPES,
         JMA_DISCOVER_TOOL_NAME,
+        build_discover_payload,
         discover_payload_from_manager,
     )
 
     class JmaDiscoverTool(Tool):
-        """Read-only catalog discovery tool (JMA AI P1 Card 1)."""
+        """Read-only catalog discovery tool (JMA AI P1 Card 1 + Card 1R).
+
+        Card 1R widens the schema with structured filters (genre, media_type,
+        artist, year, limit). Every filter is optional; at least one of
+        query/genre/media_type/artist/year must be present, which the payload
+        builder reports as a JSON error (never an exception).
+        """
 
         name = JMA_DISCOVER_TOOL_NAME
         description = JMA_DISCOVER_DESCRIPTION
-        parameters = vol.Schema({vol.Required("query"): str})
+        parameters = vol.Schema(
+            {
+                vol.Optional("query"): str,
+                vol.Optional("genre"): str,
+                vol.Optional("media_type"): vol.In(JMA_DISCOVER_MEDIA_TYPES),
+                vol.Optional("artist"): str,
+                vol.Optional("year"): vol.Coerce(int),
+                vol.Optional("limit"): vol.All(
+                    vol.Coerce(int), vol.Range(min=1, max=JMA_DISCOVER_MAX_ITEMS)
+                ),
+            }
+        )
 
         def __init__(self, catalog_manager: Any) -> None:
             self._catalog_manager = catalog_manager
@@ -100,9 +120,28 @@ def _register_ai_tools(hass: Any, entry: Any, behavior: Any) -> Callable[[], Non
         async def async_call(
             self, hass: Any, tool_input: Any, llm_context: Any
         ) -> dict[str, Any]:
-            tool_args = getattr(tool_input, "tool_args", None) or {}
-            query = tool_args.get("query", "")
-            return discover_payload_from_manager(self._catalog_manager, query)
+            tool_args = getattr(tool_input, "tool_args", None)
+            if not isinstance(tool_args, dict):
+                tool_args = {}
+            # Home Assistant dispatches tools by name without validating
+            # ``parameters``, so coerce defensively here and never raise into
+            # the LLM; ``discover_payload_from_manager`` is itself total.
+            try:
+                return discover_payload_from_manager(
+                    self._catalog_manager,
+                    tool_args.get("query", ""),
+                    genre=tool_args.get("genre"),
+                    media_type=tool_args.get("media_type"),
+                    artist=tool_args.get("artist"),
+                    year=tool_args.get("year"),
+                    limit=tool_args.get("limit"),
+                )
+            except Exception:  # noqa: BLE001 - the tool must never raise.
+                return build_discover_payload(
+                    query=str(tool_args.get("query", "") or ""),
+                    available=False,
+                    error="catalog search failed",
+                )
 
     class JMAAI(API):
         """JMA AI API exposing the read-only ``jma.discover`` tool.
