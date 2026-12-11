@@ -14,6 +14,8 @@ from .queue_store import NativeQueueStore
 from .search import CatalogManager
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from .voice_sentences import VoiceSentenceState
 
 _LOGGER = logging.getLogger(__name__)
@@ -49,6 +51,12 @@ class JellyfinAssistRuntime:
     playback_sessions: dict[str, dict[str, Any]] = field(default_factory=dict)
     playback_write_locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     voice_sentence_provisioning: "VoiceSentenceState | None" = None
+    # Handle returned by ``homeassistant.helpers.llm.async_register_api`` when
+    # the optional read-only AI discovery tools (``jma.discover``) are
+    # registered for this entry. Calling it unregisters the API. ``None``
+    # means AI tools are not registered (the default, opt-in state). Consumed
+    # on teardown / by later cards (D10).
+    ai_tools_unregister: "Callable[[], None] | None" = None
     _config_entry: "Any | None" = field(default=None, repr=False)
     _hass: "Any | None" = field(default=None, repr=False)
 

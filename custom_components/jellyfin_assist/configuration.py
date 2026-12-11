@@ -19,6 +19,7 @@ from urllib.parse import urlparse
 from .const import (
     CONF_API_KEY,
     CONF_DEFAULT_MEDIA_PLAYER,
+    CONF_ENABLE_AI_TOOLS,
     CONF_PLAYBACK_TARGETS,
     CONF_QUEUE_SERVICE_URL,
     CONF_SERVER_URL,
@@ -44,6 +45,7 @@ BEHAVIOR_OPTION_KEYS: Final = frozenset(
     {
         CONF_DEFAULT_MEDIA_PLAYER,
         CONF_PLAYBACK_TARGETS,
+        CONF_ENABLE_AI_TOOLS,
     }
 )
 LEGACY_RETIRED_OPTION_KEYS: Final = frozenset({CONF_QUEUE_SERVICE_URL})
@@ -160,6 +162,7 @@ class JellyfinBehaviorSettings:
 
     default_media_player: str | None = None
     additional_playback_targets: tuple[str, ...] = ()
+    enable_ai_tools: bool = False
 
     @classmethod
     def from_mappings(
@@ -197,9 +200,18 @@ class JellyfinBehaviorSettings:
                 if entity_id != default_media_player
             )
 
+        raw_enable_ai_tools = (
+            option_values[CONF_ENABLE_AI_TOOLS]
+            if CONF_ENABLE_AI_TOOLS in option_values
+            else legacy_values.get(CONF_ENABLE_AI_TOOLS, False)
+        )
+        if not isinstance(raw_enable_ai_tools, bool):
+            raise ValueError(f"{CONF_ENABLE_AI_TOOLS} must be a boolean")
+
         return cls(
             default_media_player=default_media_player,
             additional_playback_targets=targets,
+            enable_ai_tools=raw_enable_ai_tools,
         )
 
     @property
@@ -227,6 +239,8 @@ class JellyfinBehaviorSettings:
             result[CONF_DEFAULT_MEDIA_PLAYER] = self.default_media_player
         if self.additional_playback_targets:
             result[CONF_PLAYBACK_TARGETS] = list(self.additional_playback_targets)
+        if self.enable_ai_tools:
+            result[CONF_ENABLE_AI_TOOLS] = True
         return result
 
 

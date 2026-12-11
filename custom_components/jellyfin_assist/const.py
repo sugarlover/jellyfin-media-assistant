@@ -18,6 +18,9 @@ CONF_VERIFY_SSL: Final = "verify_ssl"
 CONF_USER_PASSWORD: Final = "user_password"
 CONF_DEFAULT_MEDIA_PLAYER: Final = "default_media_player"
 CONF_PLAYBACK_TARGETS: Final = "playback_targets"
+# Opt-in switch that exposes the read-only AI discovery tools (AI integration
+# plan decision D5). Default OFF; backend identity is never part of this card.
+CONF_ENABLE_AI_TOOLS: Final = "enable_ai_tools"
 # Retired in schema 1.3; retained only so old config entries can be migrated.
 CONF_QUEUE_SERVICE_URL: Final = "queue_service_url"
 

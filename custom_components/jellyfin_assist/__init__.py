@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +53,80 @@ async def _async_background_refresh(manager: CatalogManager) -> None:
         await manager.async_refresh()
     except CatalogRefreshError as err:
         _LOGGER.warning("Jellyfin catalog background refresh failed: %s", err)
+
+
+def _register_ai_tools(hass: Any, entry: Any, behavior: Any) -> Callable[[], None] | None:
+    """Register the opt-in JMAAI API; return its unregister handle.
+
+    Returns ``None`` when ``enable_ai_tools`` is off (the default), so the API
+    stays absent and no handle is stored. Home Assistant LLM framework imports
+    are function-local so this integration module remains importable without
+    Home Assistant installed (the catalog/search layer is HA-independent).
+
+    Model independence: the API registers through Home Assistant's generic LLM
+    API framework only; no agent, model, or backend identity is referenced.
+    """
+
+    if not behavior.enable_ai_tools:
+        return None
+
+    import voluptuous as vol
+    from homeassistant.helpers.llm import (
+        API,
+        APIInstance,
+        Tool,
+        async_register_api,
+    )
+
+    from .ai_tools import (
+        JMA_AI_API_ID,
+        JMA_AI_API_NAME,
+        JMA_AI_API_PROMPT,
+        JMA_DISCOVER_DESCRIPTION,
+        JMA_DISCOVER_TOOL_NAME,
+        discover_payload_from_manager,
+    )
+
+    class JmaDiscoverTool(Tool):
+        """Read-only catalog discovery tool (JMA AI P1 Card 1)."""
+
+        name = JMA_DISCOVER_TOOL_NAME
+        description = JMA_DISCOVER_DESCRIPTION
+        parameters = vol.Schema({vol.Required("query"): str})
+
+        def __init__(self, catalog_manager: Any) -> None:
+            self._catalog_manager = catalog_manager
+
+        async def async_call(
+            self, hass: Any, tool_input: Any, llm_context: Any
+        ) -> dict[str, Any]:
+            tool_args = getattr(tool_input, "tool_args", None) or {}
+            query = tool_args.get("query", "")
+            return discover_payload_from_manager(self._catalog_manager, query)
+
+    class JMAAI(API):
+        """JMA AI API exposing the read-only ``jma.discover`` tool.
+
+        The config entry's catalog manager is bound at registration time so the
+        tool always reflects the live catalog index. Card 2 will add the
+        ``jma.play`` / ``jma.queue`` tools to this same API.
+        """
+
+        def __init__(self, *, hass: Any, catalog_manager: Any) -> None:
+            super().__init__(hass=hass, id=JMA_AI_API_ID, name=JMA_AI_API_NAME)
+            self._catalog_manager = catalog_manager
+
+        async def async_get_api_instance(self, llm_context: Any) -> Any:
+            return APIInstance(
+                api=self,
+                api_prompt=JMA_AI_API_PROMPT,
+                llm_context=llm_context,
+                tools=[JmaDiscoverTool(self._catalog_manager)],
+            )
+
+    catalog_manager = entry.runtime_data.catalog_manager
+    api = JMAAI(hass=hass, catalog_manager=catalog_manager)
+    return async_register_api(hass, api)
 
 
 async def async_setup_entry(hass: Any, entry: Any) -> bool:
@@ -205,6 +280,10 @@ async def async_setup_entry(hass: Any, entry: Any) -> bool:
         playlist_tracking_store=playlist_tracking_store,
     )
     entry.runtime_data.async_bind_entry(entry, hass)
+
+    # Opt-in AI discovery tool (JMA AI P1 Card 1). Gated by enable_ai_tools
+    # (default OFF); the unregister handle is stored for teardown (Card 3 / D10).
+    entry.runtime_data.ai_tools_unregister = _register_ai_tools(hass, entry, behavior)
 
     from .advancement import async_setup_queue_advancement
     from .voice_sentences import async_provision_voice_sentences

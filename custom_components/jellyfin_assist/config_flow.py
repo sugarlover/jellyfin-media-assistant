@@ -35,6 +35,7 @@ from .configuration import (
 from .const import (
     CONF_API_KEY,
     CONF_DEFAULT_MEDIA_PLAYER,
+    CONF_ENABLE_AI_TOOLS,
     CONF_PLAYBACK_TARGETS,
     CONF_SERVER_URL,
     CONF_USER_ID,
@@ -81,6 +82,7 @@ OPTIONS_SCHEMA = vol.Schema(
         vol.Optional(CONF_PLAYBACK_TARGETS): EntitySelector(
             EntitySelectorConfig(domain="media_player", multiple=True)
         ),
+        vol.Optional(CONF_ENABLE_AI_TOOLS, default=False): BooleanSelector(),
     }
 )
 

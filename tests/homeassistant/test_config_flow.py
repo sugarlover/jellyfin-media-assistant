@@ -195,6 +195,47 @@ def test_options_flow_automatically_includes_default_as_effective_target() -> No
         },
     }
 
+def test_options_flow_saves_enable_ai_tools_when_enabled() -> None:
+    flow = JellyfinAssistOptionsFlow()
+    flow.config_entry = FakeEntry("entry-1", {}, options={})
+
+    result = run(
+        flow.async_step_init(
+            {
+                "default_media_player": "",
+                "enable_ai_tools": True,
+            }
+        )
+    )
+
+    assert result == {
+        "type": "create_entry",
+        "data": {"enable_ai_tools": True},
+    }
+
+def test_options_flow_omits_enable_ai_tools_when_disabled() -> None:
+    flow = JellyfinAssistOptionsFlow()
+    flow.config_entry = FakeEntry("entry-1", {}, options={"enable_ai_tools": True})
+
+    result = run(
+        flow.async_step_init(
+            {
+                "default_media_player": "",
+                "enable_ai_tools": False,
+            }
+        )
+    )
+
+    assert result == {"type": "create_entry", "data": {}}
+
+def test_options_flow_suggests_enable_ai_tools_from_existing_options() -> None:
+    flow = JellyfinAssistOptionsFlow()
+    flow.config_entry = FakeEntry("entry-1", {}, options={"enable_ai_tools": True})
+
+    run(flow.async_step_init())
+
+    assert flow.suggested_values["enable_ai_tools"] is True
+
 def test_user_step_mints_user_token_and_does_not_store_password(
     tmp_path: Path,
     monkeypatch: Any,

@@ -83,6 +83,25 @@ def test_behavior_settings_store_default_only_once() -> None:
     )
 
 
+def test_behavior_settings_parse_enable_ai_tools_option() -> None:
+    enabled = JellyfinBehaviorSettings.from_mappings({"enable_ai_tools": True})
+    assert enabled.enable_ai_tools is True
+    assert enabled.as_options() == {"enable_ai_tools": True}
+
+    disabled = JellyfinBehaviorSettings.from_mappings({"enable_ai_tools": False})
+    assert disabled.enable_ai_tools is False
+    assert disabled.as_options() == {}
+
+    default = JellyfinBehaviorSettings.from_mappings({})
+    assert default.enable_ai_tools is False
+    assert default.as_options() == {}
+
+
+def test_behavior_settings_reject_non_boolean_enable_ai_tools() -> None:
+    with pytest.raises(ValueError, match="enable_ai_tools"):
+        JellyfinBehaviorSettings.from_mappings({"enable_ai_tools": "yes"})
+
+
 def test_migration_retires_legacy_queue_service_url() -> None:
     data, options = migrate_config_entry_payload(
         {

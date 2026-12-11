@@ -555,15 +555,17 @@
   "options": {
     "step": {
       "init": {
-        "title": "Media player targets",
-        "description": "Choose the media players Jellyfin Media Assistant can use for playback.",
+        "title": "Playback and AI tools",
+        "description": "Choose the media players Jellyfin Media Assistant can use for playback and configure optional AI discovery tools.",
         "data": {
           "default_media_player": "Default Media Player",
-          "playback_targets": "Playback Targets"
+          "playback_targets": "Playback Targets",
+          "enable_ai_tools": "Enable AI Tools"
         },
         "data_description": {
           "default_media_player": "Optional. When set, Jellyfin Media Assistant uses this player when a playback request does not name one. If no default is configured, playback requests must name a media player or Jellyfin Media Assistant will ask you to choose one. The default is always included as an allowed playback target.",
-          "playback_targets": "Select additional supported playback targets. Configuring additional targets enables conservative typo matching and prevents unrelated media_player entities from being selected."
+          "playback_targets": "Select additional supported playback targets. Configuring additional targets enables conservative typo matching and prevents unrelated media_player entities from being selected.",
+          "enable_ai_tools": "Opt-in. Registers a read-only discovery tool (jma.discover) with Home Assistant's generic LLM API framework so a conversation agent can search the local Jellyfin catalog. The tool returns real catalog matches only and cannot play, queue, or modify anything. Off by default."
         }
       }
     }

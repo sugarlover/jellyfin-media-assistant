@@ -140,6 +140,82 @@ class IntentHandler:
     description: str | None = None
 
 
+class LLMContext:
+    """Minimal stand-in for homeassistant.helpers.llm.LLMContext."""
+
+    def __init__(
+        self,
+        platform: str = "test",
+        context: Any = None,
+        language: str | None = None,
+        assistant: str | None = None,
+        device_id: str | None = None,
+    ) -> None:
+        self.platform = platform
+        self.context = context
+        self.language = language
+        self.assistant = assistant
+        self.device_id = device_id
+
+
+class ToolInput:
+    """Minimal stand-in for homeassistant.helpers.llm.ToolInput."""
+
+    def __init__(self, tool_name: str, tool_args: dict[str, Any] | None = None) -> None:
+        self.tool_name = tool_name
+        self.tool_args = dict(tool_args or {})
+        self.id = "test-tool-input"
+        self.external = False
+
+
+class Tool:
+    """Minimal stand-in for homeassistant.helpers.llm.Tool."""
+
+    name: str = ""
+    description: str | None = None
+    parameters: Any = None
+
+    async def async_call(self, hass: Any, tool_input: ToolInput, llm_context: LLMContext) -> Any:
+        raise NotImplementedError
+
+
+class API:
+    """Minimal stand-in for homeassistant.helpers.llm.API (keyword-only fields)."""
+
+    def __init__(self, *, hass: Any, id: str, name: str) -> None:
+        self.hass = hass
+        self.id = id
+        self.name = name
+
+    async def async_get_api_instance(self, llm_context: LLMContext) -> "APIInstance":
+        raise NotImplementedError
+
+
+class APIInstance:
+    """Minimal stand-in for homeassistant.helpers.llm.APIInstance."""
+
+    def __init__(
+        self,
+        *,
+        api: API,
+        api_prompt: str,
+        llm_context: LLMContext,
+        tools: list[Tool],
+        custom_serializer: Any = None,
+    ) -> None:
+        self.api = api
+        self.api_prompt = api_prompt
+        self.llm_context = llm_context
+        self.tools = tools
+        self.custom_serializer = custom_serializer
+
+    async def async_call_tool(self, tool_input: ToolInput) -> Any:
+        for tool in self.tools:
+            if tool.name == tool_input.tool_name:
+                return await tool.async_call(self.api.hass, tool_input, self.llm_context)
+        raise KeyError(f'Tool "{tool_input.tool_name}" not found')
+
+
 class ConfigEntryAuthFailed(Exception):
     pass
 
@@ -260,6 +336,26 @@ def install_homeassistant_stubs() -> None:
     intent.IntentResponse = IntentResponse
     intent.IntentHandleError = IntentHandleError
 
+    llm = ModuleType("homeassistant.helpers.llm")
+    llm.LLMContext = LLMContext
+    llm.ToolInput = ToolInput
+    llm.Tool = Tool
+    llm.API = API
+    llm.APIInstance = APIInstance
+
+    def async_register_api(hass: Any, api: Any) -> Any:
+        registry = hass.data.setdefault("llm_apis", {})
+        if api.id in registry:
+            raise ValueError(f"API {api.id} is already registered")
+        registry[api.id] = api
+
+        def unregister() -> None:
+            registry.pop(api.id, None)
+
+        return unregister
+
+    llm.async_register_api = async_register_api
+
     def async_register_intent(hass: Any, handler: Any) -> None:
         hass.data.setdefault("intent", {})[handler.intent_type] = handler
 
@@ -338,6 +434,7 @@ def install_homeassistant_stubs() -> None:
     root.helpers = helpers
     root.components = components
     helpers.intent = intent
+    helpers.llm = llm
     helpers.config_validation = config_validation
     helpers.aiohttp_client = aiohttp_client
     helpers.storage = storage
@@ -354,6 +451,7 @@ def install_homeassistant_stubs() -> None:
         "homeassistant.exceptions": exceptions,
         "homeassistant.helpers": helpers,
         "homeassistant.helpers.intent": intent,
+        "homeassistant.helpers.llm": llm,
         "homeassistant.helpers.config_validation": config_validation,
         "homeassistant.helpers.aiohttp_client": aiohttp_client,
         "homeassistant.helpers.storage": storage,
