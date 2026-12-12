@@ -11,6 +11,7 @@ import pytest
 from tests.homeassistant.ha_stubs import (
     FakeEntry,
     FakeHass,
+    HomeAssistantError,
     LLMContext,
     ToolInput,
     install_homeassistant_stubs,
@@ -18,12 +19,14 @@ from tests.homeassistant.ha_stubs import (
 
 install_homeassistant_stubs()
 
-from custom_components.jellyfin_assist import async_setup_entry
+from custom_components.jellyfin_assist import async_setup_entry, async_unload_entry
 from custom_components.jellyfin_assist.api import JellyfinConnectionInfo
 from custom_components.jellyfin_assist.ai_tools import (
     JMA_AI_API_ID,
     JMA_AI_API_NAME,
     JMA_DISCOVER_TOOL_NAME,
+    JMA_PLAY_TOOL_NAME,
+    JMA_QUEUE_TOOL_NAME,
 )
 from custom_components.jellyfin_assist.search import (
     DEFAULT_CATALOG_MEDIA_TYPES,
@@ -190,7 +193,11 @@ def test_ai_api_registers_when_option_enabled(
     assert entry.runtime_data.ai_tools_unregister is not None
 
     instance = run(api.async_get_api_instance(LLMContext()))
-    assert [tool.name for tool in instance.tools] == [JMA_DISCOVER_TOOL_NAME]
+    assert [tool.name for tool in instance.tools] == [
+        JMA_DISCOVER_TOOL_NAME,
+        JMA_PLAY_TOOL_NAME,
+        JMA_QUEUE_TOOL_NAME,
+    ]
     assert "genre_family" in instance.tools[0].description
     assert "Audio-only" in instance.tools[0].description
     assert "jma.discover" in instance.api_prompt
@@ -453,3 +460,170 @@ def test_discover_tool_coerces_malformed_args_without_raising(
     # default, so all three Science Fiction movies are still returned.
     assert result["count"] == 3
     assert all(item["type"] == "Movie" for item in result["items"])
+
+
+# --- Card 3: toggle lifecycle, D10 rollback, and registration hardening. ---
+
+
+def test_duplicate_registration_raises_homeassistant_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """code-reviewer carry-forward: the real HA registry rejects a duplicate
+    API id with HomeAssistantError (homeassistant/helpers/llm.py raises
+    ``HomeAssistantError(f"API {api.id} is already registered")``), not
+    ValueError — the test stub must mirror the real exception. This pins the
+    D10 hazard through the component's own error path: a reload that skips
+    unload fails setup with the real exception, which is why
+    ``async_unload_entry`` must invoke the stored unregister handle first
+    (asserted in the lifecycle tests below)."""
+    hass, _runtime, entry = setup_entry(
+        tmp_path,
+        monkeypatch,
+        items=genre_catalog_items(),
+        options={"enable_ai_tools": True},
+    )
+
+    with pytest.raises(HomeAssistantError, match="already registered"):
+        run(async_setup_entry(hass, entry))
+
+
+def test_unload_invokes_stored_unregister_handle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC10 (D10): unloading the config entry invokes the stored unregister
+    handle exactly once; the JMAAI provider leaves the LLM registry and the
+    consumed handle is cleared so a repeated unload cannot KeyError."""
+    hass, runtime, entry = setup_entry(
+        tmp_path,
+        monkeypatch,
+        items=genre_catalog_items(),
+        options={"enable_ai_tools": True},
+    )
+
+    assert registered_api(hass) is not None  # before: registered
+    calls: list[int] = []
+    real_unregister = runtime.ai_tools_unregister
+    assert real_unregister is not None
+
+    def spy_unregister() -> None:
+        calls.append(1)
+        real_unregister()
+
+    runtime.ai_tools_unregister = spy_unregister
+
+    assert run(async_unload_entry(hass, entry)) is True
+
+    assert calls == [1]  # the stored handle was invoked exactly once
+    assert registered_api(hass) is None  # after: provider absent
+    assert runtime.ai_tools_unregister is None  # consumed handle cleared
+
+
+def test_reload_with_option_on_reregisters_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """code-reviewer carry-forward made explicit: with ``enable_ai_tools``
+    still ON, an entry reload (unload + setup) must succeed. Before D10 was
+    wired, ``async_unload_entry`` was a no-op, so the second setup died with
+    the real registry's 'API jma_ai is already registered' HomeAssistantError."""
+    hass, _runtime, entry = setup_entry(
+        tmp_path,
+        monkeypatch,
+        items=genre_catalog_items(),
+        options={"enable_ai_tools": True},
+    )
+
+    assert registered_api(hass) is not None
+    assert run(async_unload_entry(hass, entry)) is True
+    assert registered_api(hass) is None
+
+    # Reload: same entry, option still ON.
+    assert run(async_setup_entry(hass, entry)) is True
+
+    api = registered_api(hass)
+    assert api is not None
+    instance = run(api.async_get_api_instance(LLMContext()))
+    assert [tool.name for tool in instance.tools] == [
+        JMA_DISCOVER_TOOL_NAME,
+        JMA_PLAY_TOOL_NAME,
+        JMA_QUEUE_TOOL_NAME,
+    ]
+    assert entry.runtime_data.ai_tools_unregister is not None
+
+
+def test_toggle_off_reload_leaves_no_stale_provider(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AC7/AC10 rollback path: enable_ai_tools ON -> option OFF -> reload.
+    The unload step releases the provider through the stored handle, and the
+    OFF setup does not re-register, so a stale JMAAI provider cannot survive
+    a disable (D5/D10: rollback by config)."""
+    hass, _runtime, entry = setup_entry(
+        tmp_path,
+        monkeypatch,
+        items=genre_catalog_items(),
+        options={"enable_ai_tools": True},
+    )
+
+    assert registered_api(hass) is not None
+
+    # Simulate the options flow writing enable_ai_tools=False, then reload.
+    entry.options = {"enable_ai_tools": False}
+    assert run(async_unload_entry(hass, entry)) is True
+    assert registered_api(hass) is None
+
+    assert run(async_setup_entry(hass, entry)) is True
+    assert registered_api(hass) is None
+    assert entry.runtime_data.ai_tools_unregister is None
+
+
+def test_double_unload_is_safe(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real unregister pops without a default (KeyError on a second
+    pop); clearing the stored handle after the first invocation keeps a
+    repeated unload safe."""
+    hass, _runtime, entry = setup_entry(
+        tmp_path,
+        monkeypatch,
+        items=genre_catalog_items(),
+        options={"enable_ai_tools": True},
+    )
+
+    assert run(async_unload_entry(hass, entry)) is True
+    assert run(async_unload_entry(hass, entry)) is True
+    assert registered_api(hass) is None
+
+
+def test_unload_with_ai_tools_off_is_a_safe_noop(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Toggle OFF: nothing was ever registered and no handle was stored;
+    unload succeeds without touching the registry."""
+    hass, runtime, entry = setup_entry(
+        tmp_path,
+        monkeypatch,
+        items=genre_catalog_items(),
+        options={},
+    )
+
+    assert registered_api(hass) is None
+    assert runtime.ai_tools_unregister is None
+    assert run(async_unload_entry(hass, entry)) is True
+    assert registered_api(hass) is None
+
+
+def test_unload_without_runtime_data_is_safe(tmp_path: Path) -> None:
+    """Defensive: unload before setup completed (runtime_data still None,
+    e.g. after a failed setup) must not crash — mirrors test_setup.py's
+    test_unload_is_supported contract."""
+    entry = FakeEntry("entry-1", entry_data(), options={"enable_ai_tools": True})
+    hass = FakeHass(tmp_path, session=object(), entries=[entry])
+    entry.runtime_data = None
+
+    assert run(async_unload_entry(hass, entry)) is True

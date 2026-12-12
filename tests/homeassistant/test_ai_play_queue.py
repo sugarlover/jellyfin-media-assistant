@@ -1,0 +1,1131 @@
+"""Tests for Card 2: the ``jma.play`` and ``jma.queue`` AI tools (TDD).
+
+Acceptance criteria covered (card t_a3944768, plan rev-4, gate PASSED on
+Card 1R ``d380df3``):
+
+* AC2  two-stage ID validation (D7): valid / missing / stale; a missing or
+       stale id yields ``valid=false`` + ``missing_ids``/``stale_ids`` and
+       ZERO queue-service calls (validation precedes any queue mutation).
+* AC3  shortfall counts (D8): fixture catalog sized 12, requested 15 ->
+       ``requested=15, actual=12, shortfall=3``; exactly 12 items played.
+* AC4  player rules (D11): match / ambiguous (``candidates[]``, never guess)
+       / not-found, reusing the ``player_matching`` fixture vocabulary.
+* AC5  queue actions: success; ``queue_client is None`` -> 503; repeat
+       on/off; shuffle-then-repeat ordering with post-op snapshot.
+* AC9  genre_family chain: resolve player -> queue_get -> current item id ->
+       ``async_get_native_item`` re-query -> ``ids_for_genre`` -> validation
+       -> orchestrator; output carries ``similarity="genre_family"``.
+* AC11 player-less play resolves the player FIRST via the resolve service;
+       resolution failure -> ``valid=false`` + resolution error and ZERO
+       orchestrator/queue calls.
+* Registration: the play/queue tools join the Card 1 ``JMAAI`` API and stay
+       behind the opt-in ``enable_ai_tools`` option (D5).
+
+All tool paths must return JSON and never raise into the conversation loop.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+
+import pytest
+
+from custom_components.jellyfin_assist import ai_tools as ai_tools_module
+from custom_components.jellyfin_assist import orchestration as orchestration_module
+from custom_components.jellyfin_assist.ai_tools import (
+    JMA_AI_API_ID,
+    JMA_DISCOVER_TOOL_NAME,
+)
+
+# Card 2 constants (RED: ImportError until the Card 2 code lands).
+from custom_components.jellyfin_assist.ai_tools import (
+    JMA_PLAY_TOOL_NAME,
+    JMA_QUEUE_TOOL_NAME,
+)
+from custom_components.jellyfin_assist.const import (
+    CONF_DEFAULT_MEDIA_PLAYER,
+    CONF_ENABLE_AI_TOOLS,
+    CONF_PLAYBACK_TARGETS,
+)
+from custom_components.jellyfin_assist.__init__ import async_setup_entry
+
+from .ha_stubs import (
+    FakeEntry,
+    FakeHass,
+    FakeState,
+    LLMContext,
+    ToolInput,
+    install_homeassistant_stubs,
+)
+
+install_homeassistant_stubs()
+
+
+def run(coro: Any) -> Any:
+    return asyncio.run(coro)
+
+
+# ---------------------------------------------------------------------------
+# Fixtures (mirrors of tests/homeassistant/test_ai_tools.py)
+# ---------------------------------------------------------------------------
+
+BEDROOM_TV = "media_player.bedroom_tv"
+BEDROOM_SPEAKER = "media_player.bedroom_speaker"
+PLAYER_STATES = [
+    FakeState(BEDROOM_TV, friendly_name="Bedroom TV"),
+    FakeState(BEDROOM_SPEAKER, friendly_name="Bedroom Speaker"),
+]
+
+
+def entry_data() -> dict[str, Any]:
+    return {
+        "server_url": "http://jellyfin.local:8096",
+        "user_id": "USER-1",
+        "verify_ssl": True,
+        "api_key": "test-api-key",
+    }
+
+
+def connection_info() -> Any:
+    from custom_components.jellyfin_assist.api import JellyfinConnectionInfo
+
+    return JellyfinConnectionInfo(
+        server_id="server",
+        server_name="Jellyfin",
+        server_version="10.11.11",
+        user_id="USER-1",
+        user_name="Example User",
+    )
+
+
+def patched_validate(monkeypatch: pytest.MonkeyPatch) -> None:
+    from custom_components.jellyfin_assist import api as api_module
+
+    monkeypatch.setattr(
+        api_module.JellyfinApiClient,
+        "async_validate_connection",
+        lambda self, user_id="": asyncio.sleep(0, result=connection_info()),
+    )
+
+
+def write_catalog_cache(tmp_path: Any, items: tuple[dict[str, Any], ...], entry_id: str = "entry-1") -> None:
+    from custom_components.jellyfin_assist.search.catalog_cache import (
+        CatalogCacheDocument,
+        CatalogCacheStore,
+        CatalogSnapshot,
+    )
+    from custom_components.jellyfin_assist.search.catalog_loader import (
+        CatalogLoadStopReason,
+    )
+    from custom_components.jellyfin_assist.search import DEFAULT_CATALOG_MEDIA_TYPES
+
+    path = tmp_path / ".storage" / "jellyfin_assist" / f"catalog-{entry_id}.json"
+    snapshot = CatalogSnapshot(
+        requested_types=DEFAULT_CATALOG_MEDIA_TYPES,
+        items=items,
+        pages=(),
+        raw_item_count=len(items),
+        duplicate_item_count=0,
+        missing_id_count=0,
+        server_overflow_item_count=0,
+        stop_reason=CatalogLoadStopReason.COMPLETE,
+    )
+    CatalogCacheStore(path).write(
+        CatalogCacheDocument(
+            identity="http://jellyfin.local:8096:user-1",
+            created_at=1000.0,
+            snapshot=snapshot,
+        )
+    )
+
+
+def song_fixtures(
+    count: int,
+    *,
+    genre: str = "Rock",
+    prefix: str = "rock-song",
+):
+    """Build a catalog of ``count`` audio songs plus native re-query items."""
+
+    catalog_items: list[dict[str, Any]] = []
+    native_items: dict[str, dict[str, Any]] = {}
+    for number in range(1, count + 1):
+        item_id = f"{prefix}-{number}"
+        name = f"{prefix.replace('-', ' ').title()} {number}"
+        catalog_items.append(
+            {
+                "Id": item_id,
+                "Name": name,
+                "Type": "Audio",
+                "Genres": [genre],
+                "ProductionYear": 1990 + (number % 5),
+            }
+        )
+        native_items[item_id] = {
+            "Id": item_id,
+            "Name": name,
+            "Type": "Audio",
+            "Genres": [genre],
+            "ProductionYear": 1990 + (number % 5),
+            "Artists": ["Test Artist"],
+        }
+    return tuple(catalog_items), native_items
+
+
+def play_options(
+    *,
+    default_media_player: str = BEDROOM_TV,
+    targets: tuple[str, ...] = (BEDROOM_TV, BEDROOM_SPEAKER),
+) -> dict[str, Any]:
+    return {
+        CONF_ENABLE_AI_TOOLS: True,
+        CONF_DEFAULT_MEDIA_PLAYER: default_media_player,
+        CONF_PLAYBACK_TARGETS: list(targets),
+    }
+
+
+def setup_play_entry(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    items: tuple[dict[str, Any], ...],
+    options: dict[str, Any] | None = None,
+    states: list[Any] | None = None,
+    queue_client: Any = ...,
+    item_client: Any = ...,
+):
+    """Real ``async_setup_entry`` against FakeHass, with fakes injected.
+
+    ``queue_client``/``item_client`` default to permissive fakes; pass
+    ``None`` explicitly to leave the real attribute in place or override.
+    """
+
+    patched_validate(monkeypatch)
+    write_catalog_cache(tmp_path, items)
+    entry = FakeEntry(
+        "entry-1",
+        entry_data(),
+        options=play_options() if options is None else options,
+    )
+    hass = FakeHass(
+        tmp_path,
+        session=object(),
+        entries=[entry],
+        states=list(PLAYER_STATES) if states is None else states,
+    )
+    assert run(async_setup_entry(hass, entry)) is True
+    runtime = entry.runtime_data
+    if queue_client is not ...:
+        monkeypatch.setattr(
+            runtime, "queue_client", FakeQueueClient() if queue_client is None else queue_client
+        )
+    if item_client is not ...:
+        monkeypatch.setattr(
+            runtime, "client", FakeItemClient({}) if item_client is None else item_client
+        )
+    return hass, runtime, entry
+
+
+# ---------------------------------------------------------------------------
+# Test doubles (shapes verified against the real store/client contracts)
+# ---------------------------------------------------------------------------
+
+
+class FakeQueueClient:
+    """NativeQueueStore stand-in returning the real ``_response`` envelope."""
+
+    def __init__(self, *, items=None, current=None, repeat_item=False, repeat_queue=False):
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+        self.queue = list(items or [])
+        self.current = dict(current) if current else None
+        self.repeat_item = bool(repeat_item)
+        self.repeat_queue = bool(repeat_queue)
+
+    def _content(self, **extra: Any) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "success": True,
+            "status": "ok",
+            "player": BEDROOM_TV,
+            "count": len(self.queue),
+            "current_index": self.queue.index(self.current) if self.current in self.queue else None,
+            "current": dict(self.current) if self.current else None,
+            "previous": None,
+            "last_completed": None,
+            "next": self.queue[self.queue.index(self.current) + 1]
+            if self.current in self.queue
+            and self.queue.index(self.current) + 1 < len(self.queue)
+            else None,
+            "queue": [dict(item) for item in self.queue],
+            "items": [dict(item) for item in self.queue],
+            "history": [],
+            "repeat_item": self.repeat_item,
+            "repeat_queue": self.repeat_queue,
+        }
+        body.update(extra)
+        return body
+
+    def _response(self, content: dict[str, Any], *, status: int = 200) -> dict[str, Any]:
+        return {
+            "status": status,
+            "content": dict(content),
+            "headers": {"Server": "jellyfin-assist-native-queue/1"},
+        }
+
+    async def async_get(self, *, player: str) -> dict[str, Any]:
+        self.calls.append(("get", {"player": player}))
+        return self._response(self._content())
+
+    async def async_add(self, *, player: str, item: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append(("add", {"player": player, "item": dict(item)}))
+        self.queue.append(dict(item))
+        return self._response(self._content())
+
+    async def async_clear(self, *, player: str) -> dict[str, Any]:
+        self.calls.append(("clear", {"player": player}))
+        cleared = len(self.queue)
+        self.queue = []
+        self.current = None
+        return self._response(self._content(cleared_count=cleared, status="cleared"))
+
+    async def async_shuffle(self, *, player: str) -> dict[str, Any]:
+        self.calls.append(("shuffle", {"player": player}))
+        if not self.queue:
+            return self._response(self._content(status="empty", success=False))
+        original = [dict(item) for item in self.queue]
+        self.queue = list(reversed(self.queue))
+        return self._response(
+            self._content(
+                status="shuffled",
+                order_changed=True,
+                shuffled_count=len(self.queue),
+                original_queue=original,
+            )
+        )
+
+    async def async_settings(
+        self,
+        *,
+        player: str,
+        repeat_item: bool = False,
+        repeat_queue: bool = False,
+    ) -> dict[str, Any]:
+        self.calls.append(
+            (
+                "settings",
+                {"player": player, "repeat_item": bool(repeat_item), "repeat_queue": bool(repeat_queue)},
+            )
+        )
+        if repeat_item:
+            self.repeat_item = True
+            self.repeat_queue = False
+        elif repeat_queue:
+            self.repeat_queue = True
+            self.repeat_item = False
+        else:
+            self.repeat_item = False
+            self.repeat_queue = False
+        return self._response(
+            self._content(
+                status="settings_updated",
+                message="Queue settings updated.",
+            )
+        )
+
+
+class FakeItemClient:
+    """JellyfinApiClient stand-in for ``async_get_item`` (D7 stage 2)."""
+
+    def __init__(self, items: dict[str, dict[str, Any]]):
+        self.items = {item_id: dict(item) for item_id, item in items.items()}
+        self.calls: list[tuple[str, str]] = []
+
+    async def async_get_item(self, user_id: str, item_id: str, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append((user_id, item_id))
+        item = self.items.get(item_id)
+        if item is None:
+            raise ValueError(f"Item {item_id} not found")
+        return dict(item)
+
+
+def spy_prepare(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    calls: list[str] = []
+
+    async def prepare(hass: Any, runtime: Any, *, media_player: str) -> dict[str, Any]:
+        calls.append(media_player)
+        return {"success": True, "media_player": media_player}
+
+    monkeypatch.setattr(orchestration_module, "async_prepare_play_session", prepare)
+    return calls
+
+
+def spy_play(monkeypatch: pytest.MonkeyPatch, *, success: bool = True) -> list[Any]:
+    calls: list[Any] = []
+
+    async def play(hass: Any, runtime: Any, *, item: Any, media_player: str, **kwargs: Any) -> dict[str, Any]:
+        calls.append(item)
+        return {
+            "success": success,
+            "status": "playing" if success else "playback_failed",
+            "message": "Playing." if success else "Playback failed.",
+        }
+
+    monkeypatch.setattr(orchestration_module, "async_play_item", play)
+    return calls
+
+
+def spy_playback_plan(monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    calls: list[Any] = []
+
+    async def plan(hass: Any, runtime: Any, resolver: Any, playback_plan: Any, **kwargs: Any) -> dict[str, Any]:
+        calls.append(playback_plan)
+        return {"success": True, "status": "playing", "message": "Playing."}
+
+    monkeypatch.setattr(orchestration_module, "_async_execute_playback_plan", plan)
+    return calls
+
+
+# ---------------------------------------------------------------------------
+# Tool access helpers
+# ---------------------------------------------------------------------------
+
+
+def registered_api(hass: Any) -> Any:
+    return hass.data.get("llm_apis", {}).get(JMA_AI_API_ID)
+
+
+def api_tools(api: Any) -> dict[str, Any]:
+    instance = run(api.async_get_api_instance(LLMContext()))
+    return {tool.name: tool for tool in instance.tools}
+
+
+def call_play(hass: Any, tool: Any, tool_args: Any) -> dict[str, Any]:
+    return run(tool.async_call(hass, ToolInput(JMA_PLAY_TOOL_NAME, tool_args), LLMContext()))
+
+
+def call_queue(hass: Any, tool: Any, tool_args: Any) -> dict[str, Any]:
+    return run(tool.async_call(hass, ToolInput(JMA_QUEUE_TOOL_NAME, tool_args), LLMContext()))
+
+
+# ---------------------------------------------------------------------------
+# Registration (D5: opt-in, same JMAAI API as Card 1)
+# ---------------------------------------------------------------------------
+
+
+def test_play_and_queue_tools_register_on_jma_ai_api(tmp_path, monkeypatch) -> None:
+    catalog_items, native_items = song_fixtures(3)
+    hass, runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        item_client=FakeItemClient(native_items),
+    )
+    api = registered_api(hass)
+    assert api is not None
+    tools = api_tools(api)
+    assert list(tools) == [JMA_DISCOVER_TOOL_NAME, JMA_PLAY_TOOL_NAME, JMA_QUEUE_TOOL_NAME]
+    instance = run(api.async_get_api_instance(LLMContext()))
+    assert "jma.play" in instance.api_prompt
+    assert "jma.queue" in instance.api_prompt
+
+
+def test_play_queue_tools_absent_when_option_disabled(tmp_path, monkeypatch) -> None:
+    catalog_items, _ = song_fixtures(1)
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        options={CONF_ENABLE_AI_TOOLS: False},
+    )
+    assert registered_api(hass) is None
+
+
+# ---------------------------------------------------------------------------
+# Pure argument coercion / payload helpers (no HA involved)
+# ---------------------------------------------------------------------------
+
+
+def test_coerce_play_args_accepts_and_normalizes() -> None:
+    args, error = ai_tools_module.coerce_play_args({"item_ids": ["a", "a", "", " b "]})
+    assert error is None
+    assert args["item_ids"] == ["a", "b"]
+
+    args, error = ai_tools_module.coerce_play_args({"item_ids": "song-1"})
+    assert error is None
+    assert args["item_ids"] == ["song-1"]
+
+    args, error = ai_tools_module.coerce_play_args({"item_ids": ["a"], "mode": "PLAY"})
+    assert error is None
+    assert args["mode"] == "play"
+
+    args, error = ai_tools_module.coerce_play_args({"similar_to_current": "true"})
+    assert error is None
+    assert args["similar_to_current"] is True
+
+    args, error = ai_tools_module.coerce_play_args({"item_ids": ["a"], "requested_count": "15"})
+    assert error is None
+    assert args["requested_count"] == 15
+
+
+def test_coerce_play_args_rejects_bad_values() -> None:
+    for tool_args in (None, {}, {"item_ids": []}, {"item_ids": ["a"], "mode": "dance"}):
+        _args, error = ai_tools_module.coerce_play_args(tool_args)
+        assert error, f"expected error for {tool_args!r}"
+
+    _args, error = ai_tools_module.coerce_play_args({"similar_to_current": "maybe"})
+    assert error
+
+    _args, error = ai_tools_module.coerce_play_args({"item_ids": ["a"], "requested_count": 0})
+    assert error
+
+
+def test_coerce_queue_args_accepts_and_rejects() -> None:
+    args, error = ai_tools_module.coerce_queue_args({"action": "Shuffle"})
+    assert error is None
+    assert args["action"] == "shuffle"
+
+    args, error = ai_tools_module.coerce_queue_args({"action": "repeat", "repeat_mode": "item"})
+    assert error is None
+    assert args["repeat_mode"] == "item"
+
+    for tool_args in (None, {}, {"action": "dance"}, {"action": "repeat"}, {"action": "repeat", "repeat_mode": "bogus"}):
+        _args, error = ai_tools_module.coerce_queue_args(tool_args)
+        assert error, f"expected error for {tool_args!r}"
+
+
+def test_build_play_payload_computes_shortfall() -> None:
+    payload = ai_tools_module.build_play_payload(
+        valid=True,
+        play=True,
+        status="playing",
+        requested=15,
+        actual=12,
+    )
+    assert payload["requested"] == 15
+    assert payload["actual"] == 12
+    assert payload["shortfall"] == 3
+
+    payload = ai_tools_module.build_play_payload(valid=True, play=True, status="playing", requested=2, actual=5)
+    assert payload["shortfall"] == 0  # never negative
+
+
+def test_build_queue_payload_extracts_snapshot_and_codes() -> None:
+    resolution = {"resolved": True, "entity_id": BEDROOM_TV, "name": "Bedroom TV", "player_resolution": None}
+    result = {
+        "success": True,
+        "status": "shuffled",
+        "message": "Shuffled.",
+        "items": [{"id": "a"}],
+        "total_count": 1,
+        "current_item": None,
+        "next_item": None,
+        "repeat_item": False,
+        "repeat_queue": True,
+        "queue_response": {"status": 200},
+    }
+    payload = ai_tools_module.build_queue_payload(action="shuffle", resolution=resolution, result=result)
+    assert payload["success"] is True
+    assert payload["status"] == "shuffled"
+    assert payload["status_code"] == 200
+    assert payload["media_player"] == BEDROOM_TV
+    assert payload["snapshot"]["repeat_queue"] is True
+
+    payload = ai_tools_module.build_queue_payload(action="status", resolution=resolution, result=None)
+    assert payload["success"] is False
+    assert payload["status"] == "unavailable"
+    assert payload["status_code"] == 503
+
+
+# ---------------------------------------------------------------------------
+# AC2: two-stage ID validation (D7) — before any queue mutation
+# ---------------------------------------------------------------------------
+
+
+def test_play_valid_ids_reports_counts_and_queues_items(tmp_path, monkeypatch) -> None:
+    catalog_items, native_items = song_fixtures(3)
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        queue_client=queue_client,
+        item_client=FakeItemClient(native_items),
+    )
+    spy_prepare(monkeypatch)
+    played = spy_play(monkeypatch)
+    tool = api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME]
+
+    result = call_play(
+        hass,
+        tool,
+        {"item_ids": ["rock-song-1", "rock-song-2", "rock-song-3"], "requested_count": 3},
+    )
+
+    assert result["valid"] is True
+    assert result["play"] is True
+    assert result["requested"] == 3
+    assert result["actual"] == 3
+    assert result["shortfall"] == 0
+    assert result["media_player"] == BEDROOM_TV
+    assert len(played) == 1
+    assert len([call for call in queue_client.calls if call[0] == "add"]) == 3
+
+
+def test_play_missing_id_valid_false_zero_queue_calls(tmp_path, monkeypatch) -> None:
+    catalog_items, native_items = song_fixtures(2)
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        queue_client=queue_client,
+        item_client=FakeItemClient(native_items),
+    )
+    spy_prepare(monkeypatch)
+    played = spy_play(monkeypatch)
+    tool = api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME]
+
+    result = call_play(hass, tool, {"item_ids": ["rock-song-1", "ghost-999"], "requested_count": 2})
+
+    assert result["valid"] is False
+    assert result["play"] is False
+    assert result["missing_ids"] == ["ghost-999"]
+    assert result["actual"] == 0
+    assert result["shortfall"] == 2
+    assert queue_client.calls == []  # queue-service call count == 0
+    assert played == []
+
+
+def test_play_stale_id_valid_false_zero_queue_calls(tmp_path, monkeypatch) -> None:
+    catalog_items, native_items = song_fixtures(2)
+    queue_client = FakeQueueClient()
+    # rock-song-2 is in the catalog cache but gone from the server (stale).
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        queue_client=queue_client,
+        item_client=FakeItemClient({"rock-song-1": native_items["rock-song-1"]}),
+    )
+    spy_prepare(monkeypatch)
+    played = spy_play(monkeypatch)
+    tool = api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME]
+
+    result = call_play(hass, tool, {"item_ids": ["rock-song-1", "rock-song-2"]})
+
+    assert result["valid"] is False
+    assert result["play"] is False
+    assert result["stale_ids"] == ["rock-song-2"]
+    assert result["missing_ids"] == []
+    assert queue_client.calls == []
+    assert played == []
+
+
+# ---------------------------------------------------------------------------
+# AC3: shortfall counts (D8) — never fabricate
+# ---------------------------------------------------------------------------
+
+
+def test_play_shortfall_requested_15_actual_12(tmp_path, monkeypatch) -> None:
+    catalog_items, native_items = song_fixtures(12)
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        queue_client=queue_client,
+        item_client=FakeItemClient(native_items),
+    )
+    spy_prepare(monkeypatch)
+    played = spy_play(monkeypatch)
+    tool = api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME]
+
+    item_ids = [f"rock-song-{number}" for number in range(1, 13)]
+    result = call_play(hass, tool, {"item_ids": item_ids, "requested_count": 15})
+
+    assert result["valid"] is True
+    assert result["play"] is True
+    assert result["requested"] == 15
+    assert result["actual"] == 12
+    assert result["shortfall"] == 3
+    assert len([call for call in queue_client.calls if call[0] == "add"]) == 12  # plays exactly 12
+    assert len(played) == 1  # playback starts on the first item only
+
+
+# ---------------------------------------------------------------------------
+# AC4: player rules (D11) — match / ambiguous / not-found
+# ---------------------------------------------------------------------------
+
+
+def test_play_named_player_match(tmp_path, monkeypatch) -> None:
+    catalog_items, native_items = song_fixtures(2)
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        item_client=FakeItemClient(native_items),
+    )
+    spy_prepare(monkeypatch)
+    spy_play(monkeypatch)
+    tool = api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME]
+
+    result = call_play(hass, tool, {"item_ids": ["rock-song-1"], "media_player": "Bedroom Speaker"})
+
+    assert result["valid"] is True
+    assert result["media_player"] == BEDROOM_SPEAKER
+    assert result["media_player_name"] == "Bedroom Speaker"
+
+
+def test_play_ambiguous_player_candidates_never_guesses(tmp_path, monkeypatch) -> None:
+    catalog_items, native_items = song_fixtures(2)
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        queue_client=queue_client,
+        item_client=FakeItemClient(native_items),
+    )
+    spy_prepare(monkeypatch)
+    played = spy_play(monkeypatch)
+    tool = api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME]
+
+    result = call_play(hass, tool, {"item_ids": ["rock-song-1"], "media_player": "bedroom"})
+
+    assert result["valid"] is False
+    assert result["play"] is False
+    assert result["status"] == "ambiguous"
+    entity_ids = {candidate["entity_id"] for candidate in result["candidates"]}
+    assert entity_ids == {BEDROOM_TV, BEDROOM_SPEAKER}
+    assert queue_client.calls == []
+    assert played == []
+
+
+def test_play_not_found_player_error(tmp_path, monkeypatch) -> None:
+    catalog_items, native_items = song_fixtures(2)
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        queue_client=queue_client,
+        item_client=FakeItemClient(native_items),
+    )
+    spy_prepare(monkeypatch)
+    played = spy_play(monkeypatch)
+    tool = api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME]
+
+    result = call_play(hass, tool, {"item_ids": ["rock-song-1"], "media_player": "kitchen"})
+
+    assert result["valid"] is False
+    assert result["play"] is False
+    assert result["status"] == "not_found"
+    assert result["error"]
+    assert queue_client.calls == []
+    assert played == []
+
+
+# ---------------------------------------------------------------------------
+# AC11: player-less play resolves the player FIRST
+# ---------------------------------------------------------------------------
+
+
+def test_playerless_play_resolves_player_first(tmp_path, monkeypatch) -> None:
+    catalog_items, native_items = song_fixtures(2)
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        item_client=FakeItemClient(native_items),
+    )
+    spy_prepare(monkeypatch)
+    spy_play(monkeypatch)
+    tool = api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME]
+
+    result = call_play(hass, tool, {"item_ids": ["rock-song-1"]})
+
+    assert result["valid"] is True
+    assert result["media_player"] == BEDROOM_TV
+    services_called = [call["service"] for call in hass.services.calls]
+    assert services_called and services_called[0] == "resolve_media_player"
+
+
+def test_playerless_play_resolution_failure_zero_calls(tmp_path, monkeypatch) -> None:
+    catalog_items, native_items = song_fixtures(2)
+    queue_client = FakeQueueClient()
+    hass, runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        queue_client=queue_client,
+        item_client=FakeItemClient(native_items),
+        options=play_options(default_media_player="media_player.kitchen_tv"),
+    )
+    seam_calls = spy_playback_plan(monkeypatch)
+    played = spy_play(monkeypatch)
+    tool = api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME]
+
+    result = call_play(hass, tool, {"item_ids": ["rock-song-1"]})
+
+    assert result["valid"] is False
+    assert result["status"] == "not_found"
+    assert result["error"]
+    assert seam_calls == []  # orchestrator call count == 0
+    assert played == []
+    assert queue_client.calls == []
+
+
+# ---------------------------------------------------------------------------
+# AC5: queue actions
+# ---------------------------------------------------------------------------
+
+
+def test_queue_status_returns_snapshot(tmp_path, monkeypatch) -> None:
+    catalog_items, _ = song_fixtures(2)
+    queue_client = FakeQueueClient(items=[{"id": "rock-song-1", "name": "Rock Song 1", "type": "Audio"}])
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        queue_client=queue_client,
+    )
+    tool = api_tools(registered_api(hass))[JMA_QUEUE_TOOL_NAME]
+
+    result = call_queue(hass, tool, {"action": "status"})
+
+    assert result["success"] is True
+    assert result["status_code"] == 200
+    assert result["media_player"] == BEDROOM_TV
+    assert result["total_count"] == 1
+    assert len(result["items"]) == 1
+    assert queue_client.calls[0][0] == "get"
+
+
+def test_queue_shuffle_success(tmp_path, monkeypatch) -> None:
+    catalog_items, _ = song_fixtures(2)
+    queue_client = FakeQueueClient(
+        items=[
+            {"id": "rock-song-1", "name": "Rock Song 1", "type": "Audio"},
+            {"id": "rock-song-2", "name": "Rock Song 2", "type": "Audio"},
+            {"id": "rock-song-3", "name": "Rock Song 3", "type": "Audio"},
+        ]
+    )
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        queue_client=queue_client,
+    )
+    tool = api_tools(registered_api(hass))[JMA_QUEUE_TOOL_NAME]
+
+    result = call_queue(hass, tool, {"action": "shuffle"})
+
+    assert result["success"] is True
+    assert result["status"] == "shuffled"
+    assert any(call[0] == "shuffle" for call in queue_client.calls)
+
+
+def test_queue_repeat_item_on_then_off(tmp_path, monkeypatch) -> None:
+    catalog_items, _ = song_fixtures(2)
+    queue_client = FakeQueueClient(items=[{"id": "rock-song-1", "name": "Rock Song 1", "type": "Audio"}])
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        queue_client=queue_client,
+    )
+    tool = api_tools(registered_api(hass))[JMA_QUEUE_TOOL_NAME]
+
+    result_on = call_queue(hass, tool, {"action": "repeat", "repeat_mode": "item"})
+    assert result_on["success"] is True
+    assert result_on["repeat_item"] is True
+    settings_calls = [call for call in queue_client.calls if call[0] == "settings"]
+    assert settings_calls[-1][1]["repeat_item"] is True
+
+    result_off = call_queue(hass, tool, {"action": "repeat", "repeat_mode": "off"})
+    assert result_off["success"] is True
+    assert result_off["repeat_item"] is False
+    assert result_off["repeat_queue"] is False
+    settings_calls = [call for call in queue_client.calls if call[0] == "settings"]
+    assert settings_calls[-1][1]["repeat_item"] is False
+
+
+def test_queue_shuffle_then_repeat_off_ordered_with_snapshot(tmp_path, monkeypatch) -> None:
+    catalog_items, _ = song_fixtures(2)
+    queue_client = FakeQueueClient(
+        items=[
+            {"id": "rock-song-1", "name": "Rock Song 1", "type": "Audio"},
+            {"id": "rock-song-2", "name": "Rock Song 2", "type": "Audio"},
+            {"id": "rock-song-3", "name": "Rock Song 3", "type": "Audio"},
+        ],
+        repeat_item=True,
+    )
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        queue_client=queue_client,
+    )
+    tool = api_tools(registered_api(hass))[JMA_QUEUE_TOOL_NAME]
+
+    first = call_queue(hass, tool, {"action": "shuffle"})
+    second = call_queue(hass, tool, {"action": "repeat", "repeat_mode": "off"})
+
+    assert first["success"] is True
+    assert second["success"] is True
+    operations = [call[0] for call in queue_client.calls]
+    assert "shuffle" in operations and "settings" in operations
+    assert operations.index("shuffle") < operations.index("settings")
+    assert second["repeat_item"] is False
+    assert second["repeat_queue"] is False
+
+
+def test_queue_clear(tmp_path, monkeypatch) -> None:
+    catalog_items, _ = song_fixtures(2)
+    queue_client = FakeQueueClient(
+        items=[
+            {"id": "rock-song-1", "name": "Rock Song 1", "type": "Audio"},
+            {"id": "rock-song-2", "name": "Rock Song 2", "type": "Audio"},
+        ]
+    )
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        queue_client=queue_client,
+    )
+    tool = api_tools(registered_api(hass))[JMA_QUEUE_TOOL_NAME]
+
+    result = call_queue(hass, tool, {"action": "clear"})
+
+    assert result["success"] is True
+    assert result["status"] == "cleared"
+    assert result["total_count"] == 0
+    assert any(call[0] == "clear" for call in queue_client.calls)
+
+
+def test_queue_unavailable_when_queue_client_none(tmp_path, monkeypatch) -> None:
+    catalog_items, _ = song_fixtures(2)
+    hass, runtime, _entry = setup_play_entry(tmp_path, monkeypatch, items=catalog_items)
+    runtime.queue_client = None
+    tool = api_tools(registered_api(hass))[JMA_QUEUE_TOOL_NAME]
+
+    for action in ("status", "shuffle", "repeat", "clear"):
+        tool_args: dict[str, Any] = {"action": action}
+        if action == "repeat":
+            tool_args["repeat_mode"] = "item"
+        result = call_queue(hass, tool, tool_args)
+        assert result["success"] is False, f"{action} should fail without a queue client"
+        assert result["status"] == "unavailable", f"{action} expected status=unavailable"
+        assert result["status_code"] == 503, f"{action} expected 503"
+
+
+# ---------------------------------------------------------------------------
+# AC9: genre_family similar-to-current chain (D6, Audio-only)
+# ---------------------------------------------------------------------------
+
+
+def similar_fixtures():
+    """Current song + 3 Indie Rock songs + a Pop song + a same-genre Movie."""
+
+    def audio(item_id: str, name: str, genres: tuple[str, ...]) -> dict[str, Any]:
+        return {
+            "Id": item_id,
+            "Name": name,
+            "Type": "Audio",
+            "Genres": list(genres),
+            "ProductionYear": 2001,
+            "Artists": ["Test Artist"],
+        }
+
+    catalog_items = (
+        audio("song-current", "Current Indie Anthem", ("Indie Rock",)),
+        audio("song-indie-1", "Indie One", ("Indie Rock",)),
+        audio("song-indie-2", "Indie Two", ("Indie Rock", "Dream Pop")),
+        audio("song-indie-3", "Indie Three", ("Indie Rock",)),
+        audio("song-pop-1", "Pop One", ("Pop",)),
+        {
+            "Id": "movie-sf-1",
+            "Name": "Space Odyssey",
+            "Type": "Movie",
+            "Genres": ["Indie Rock"],
+            "ProductionYear": 1999,
+        },
+    )
+    native_items = {item["Id"]: dict(item) for item in catalog_items if item["Type"] == "Audio"}
+    return catalog_items, native_items
+
+
+def test_similar_to_current_song_genre_family_chain(tmp_path, monkeypatch) -> None:
+    catalog_items, native_items = similar_fixtures()
+    queue_client = FakeQueueClient(
+        items=[{"id": "song-current", "name": "Current Indie Anthem", "type": "Audio"}],
+        current={"id": "song-current", "name": "Current Indie Anthem", "type": "Audio"},
+    )
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        queue_client=queue_client,
+        item_client=FakeItemClient(native_items),
+    )
+    spy_prepare(monkeypatch)
+    played = spy_play(monkeypatch)
+    tool = api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME]
+
+    result = call_play(hass, tool, {"similar_to_current": True})
+
+    assert result["valid"] is True
+    assert result["play"] is True
+    assert result["similarity"] == "genre_family"
+    # Stage 2 re-queried the current song first, then the selected candidate.
+    assert item_client_calls(hass) == [("USER-1", "song-current"), ("USER-1", "song-indie-1")]
+    assert len(played) == 1
+    assert played[0]["id"] == "song-indie-1"
+    assert len([call for call in queue_client.calls if call[0] == "add"]) == 1
+    # The current song itself and the same-genre Movie are never selected.
+    assert "song-current" not in {item["id"] for item in result["items"]}
+    assert "movie-sf-1" not in {item["id"] for item in result["items"]}
+
+
+def item_client_calls(hass: Any) -> list[tuple[str, str]]:
+    runtime = hass.config_entries.async_loaded_entries("jellyfin_assist")[0].runtime_data
+    return runtime.client.calls
+
+
+def test_similar_to_current_requested_count_selects_three(tmp_path, monkeypatch) -> None:
+    catalog_items, native_items = similar_fixtures()
+    queue_client = FakeQueueClient(
+        items=[{"id": "song-current", "name": "Current Indie Anthem", "type": "Audio"}],
+        current={"id": "song-current", "name": "Current Indie Anthem", "type": "Audio"},
+    )
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        queue_client=queue_client,
+        item_client=FakeItemClient(native_items),
+    )
+    spy_prepare(monkeypatch)
+    played = spy_play(monkeypatch)
+    tool = api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME]
+
+    result = call_play(hass, tool, {"similar_to_current": True, "requested_count": 3})
+
+    assert result["valid"] is True
+    assert result["similarity"] == "genre_family"
+    assert result["requested"] == 3
+    assert result["actual"] == 3
+    assert len([call for call in queue_client.calls if call[0] == "add"]) == 3
+    assert len(played) == 1
+
+
+def test_similar_to_current_without_current_item(tmp_path, monkeypatch) -> None:
+    catalog_items, native_items = similar_fixtures()
+    queue_client = FakeQueueClient()  # empty queue, no current item
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        queue_client=queue_client,
+        item_client=FakeItemClient(native_items),
+    )
+    spy_prepare(monkeypatch)
+    played = spy_play(monkeypatch)
+    tool = api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME]
+
+    result = call_play(hass, tool, {"similar_to_current": True})
+
+    assert result["valid"] is False
+    assert result["status"] == "no_current_item"
+    assert played == []
+
+
+def test_similar_to_current_unknown_genre_no_similar(tmp_path, monkeypatch) -> None:
+    catalog_items, native_items = similar_fixtures()
+    # Current song's genre does not exist anywhere else in the catalog.
+    native_items["song-current"]["Genres"] = ["Quantum Foam"]
+    queue_client = FakeQueueClient(
+        items=[{"id": "song-current", "name": "Current Indie Anthem", "type": "Audio"}],
+        current={"id": "song-current", "name": "Current Indie Anthem", "type": "Audio"},
+    )
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        queue_client=queue_client,
+        item_client=FakeItemClient(native_items),
+    )
+    spy_prepare(monkeypatch)
+    played = spy_play(monkeypatch)
+    tool = api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME]
+
+    result = call_play(hass, tool, {"similar_to_current": True})
+
+    assert result["valid"] is False
+    assert result["status"] == "no_similar_items"
+    assert played == []
+
+
+# ---------------------------------------------------------------------------
+# Never raise into the conversation loop
+# ---------------------------------------------------------------------------
+
+
+def test_play_tool_coerces_malformed_args_without_raising(tmp_path, monkeypatch) -> None:
+    catalog_items, native_items = song_fixtures(2)
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        queue_client=queue_client,
+        item_client=FakeItemClient(native_items),
+    )
+    tool = api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME]
+
+    result = run(tool.async_call(hass, ToolInput(JMA_PLAY_TOOL_NAME, None), LLMContext()))
+
+    assert isinstance(result, dict)
+    assert result["valid"] is False
+    assert result["error"]
+    assert queue_client.calls == []
+
+
+def test_queue_tool_invalid_action_returns_json(tmp_path, monkeypatch) -> None:
+    catalog_items, _ = song_fixtures(2)
+    hass, _runtime, _entry = setup_play_entry(tmp_path, monkeypatch, items=catalog_items)
+    tool = api_tools(registered_api(hass))[JMA_QUEUE_TOOL_NAME]
+
+    result = run(tool.async_call(hass, ToolInput(JMA_QUEUE_TOOL_NAME, {"action": "dance"}), LLMContext()))
+
+    assert isinstance(result, dict)
+    assert result["success"] is False
+    assert result["status"] == "invalid_args"
+
+
+def test_play_tool_never_raises_when_action_layer_fails(tmp_path, monkeypatch) -> None:
+    catalog_items, native_items = song_fixtures(2)
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        item_client=FakeItemClient(native_items),
+    )
+
+    async def boom(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        raise RuntimeError("action layer exploded")
+
+    monkeypatch.setattr(ai_tools_module_actions(), "async_jma_play", boom)
+    tool = api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME]
+
+    result = run(tool.async_call(hass, ToolInput(JMA_PLAY_TOOL_NAME, {"item_ids": ["rock-song-1"]}), LLMContext()))
+
+    assert isinstance(result, dict)
+    assert result["valid"] is False
+
+
+def ai_tools_module_actions() -> Any:
+    from custom_components.jellyfin_assist import ai_actions
+
+    return ai_actions

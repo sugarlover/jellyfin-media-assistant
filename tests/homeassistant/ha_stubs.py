@@ -224,6 +224,10 @@ class ConfigEntryNotReady(Exception):
     pass
 
 
+class HomeAssistantError(Exception):
+    pass
+
+
 class OptionsFlow:
     def __init__(self) -> None:
         self.config_entry: Any = None
@@ -303,6 +307,7 @@ def install_homeassistant_stubs() -> None:
     vol.Required = lambda key, default=None: _Marker(key, default)
     vol.Optional = lambda key, default=None: _Marker(key, default)
     vol.In = lambda values: ("in", tuple(values))
+    setattr(vol, "Any", lambda *validators: ("any", validators))
     vol.All = lambda *validators: ("all", validators)
     vol.Coerce = lambda target: ("coerce", target)
     vol.Range = lambda **kwargs: ("range", kwargs)
@@ -328,6 +333,7 @@ def install_homeassistant_stubs() -> None:
     exceptions.ServiceValidationError = ServiceValidationError
     exceptions.ConfigEntryAuthFailed = ConfigEntryAuthFailed
     exceptions.ConfigEntryNotReady = ConfigEntryNotReady
+    exceptions.HomeAssistantError = HomeAssistantError
 
     helpers = ModuleType("homeassistant.helpers")
     intent = ModuleType("homeassistant.helpers.intent")
@@ -346,11 +352,16 @@ def install_homeassistant_stubs() -> None:
     def async_register_api(hass: Any, api: Any) -> Any:
         registry = hass.data.setdefault("llm_apis", {})
         if api.id in registry:
-            raise ValueError(f"API {api.id} is already registered")
+            # Mirrors homeassistant/helpers/llm.py: the real registry raises
+            # HomeAssistantError (not ValueError) on a duplicate API id.
+            raise HomeAssistantError(f"API {api.id} is already registered")
         registry[api.id] = api
 
         def unregister() -> None:
-            registry.pop(api.id, None)
+            # Mirrors the real unregister closure: ``apis.pop(api.id)`` with
+            # no default — a second pop raises KeyError, which is why JMA
+            # clears the stored handle after invoking it (D10).
+            registry.pop(api.id)
 
         return unregister
 

@@ -86,9 +86,19 @@ def _register_ai_tools(hass: Any, entry: Any, behavior: Any) -> Callable[[], Non
         JMA_DISCOVER_MAX_ITEMS,
         JMA_DISCOVER_MEDIA_TYPES,
         JMA_DISCOVER_TOOL_NAME,
+        JMA_PLAY_DESCRIPTION,
+        JMA_PLAY_MAX_ITEMS,
+        JMA_PLAY_MODES,
+        JMA_PLAY_TOOL_NAME,
+        JMA_QUEUE_ACTIONS,
+        JMA_QUEUE_DESCRIPTION,
+        JMA_QUEUE_TOOL_NAME,
+        JMA_REPEAT_MODES,
         build_discover_payload,
+        build_play_payload,
         discover_payload_from_manager,
     )
+    from . import ai_actions
 
     class JmaDiscoverTool(Tool):
         """Read-only catalog discovery tool (JMA AI P1 Card 1 + Card 1R).
@@ -143,28 +153,119 @@ def _register_ai_tools(hass: Any, entry: Any, behavior: Any) -> Callable[[], Non
                     error="catalog search failed",
                 )
 
-    class JMAAI(API):
-        """JMA AI API exposing the read-only ``jma.discover`` tool.
+    class JmaPlayTool(Tool):
+        """Playback/queueing tool (JMA AI P1 Card 2).
 
-        The config entry's catalog manager is bound at registration time so the
-        tool always reflects the live catalog index. Card 2 will add the
-        ``jma.play`` / ``jma.queue`` tools to this same API.
+        Thin wrapper around :func:`ai_actions.async_jma_play` (looked up at
+        call time so tests can substitute the action layer): all validation,
+        player resolution and queue logic lives there. Every path returns a
+        JSON payload; the tool never raises into the conversation loop.
         """
 
-        def __init__(self, *, hass: Any, catalog_manager: Any) -> None:
+        name = JMA_PLAY_TOOL_NAME
+        description = JMA_PLAY_DESCRIPTION
+        parameters = vol.Schema(
+            {
+                vol.Optional("item_ids"): vol.Any([str], str),
+                vol.Optional("similar_to_current"): bool,
+                vol.Optional("mode"): vol.In(JMA_PLAY_MODES),
+                vol.Optional("requested_count"): vol.All(
+                    vol.Coerce(int), vol.Range(min=1, max=JMA_PLAY_MAX_ITEMS)
+                ),
+                vol.Optional("media_player"): str,
+            }
+        )
+
+        def __init__(self, runtime: Any) -> None:
+            self._runtime = runtime
+
+        async def async_call(
+            self, hass: Any, tool_input: Any, llm_context: Any
+        ) -> dict[str, Any]:
+            tool_args = getattr(tool_input, "tool_args", None)
+            if not isinstance(tool_args, dict):
+                tool_args = {}
+            try:
+                return await ai_actions.async_jma_play(
+                    hass, self._runtime, tool_args
+                )
+            except Exception:  # noqa: BLE001 - the tool must never raise.
+                return build_play_payload(
+                    valid=False,
+                    play=False,
+                    status="tool_error",
+                    error="The play tool could not be completed.",
+                )
+
+    class JmaQueueTool(Tool):
+        """Queue management tool (JMA AI P1 Card 2).
+
+        Thin wrapper around :func:`ai_actions.async_jma_queue` (looked up at
+        call time so tests can substitute the action layer): status/shuffle/
+        repeat/clear reuse the existing ``queue_control`` entry points.
+        Every path returns a JSON payload; the tool never raises.
+        """
+
+        name = JMA_QUEUE_TOOL_NAME
+        description = JMA_QUEUE_DESCRIPTION
+        parameters = vol.Schema(
+            {
+                vol.Required("action"): vol.In(JMA_QUEUE_ACTIONS),
+                vol.Optional("repeat_mode"): vol.In(JMA_REPEAT_MODES),
+                vol.Optional("media_player"): str,
+            }
+        )
+
+        def __init__(self, runtime: Any) -> None:
+            self._runtime = runtime
+
+        async def async_call(
+            self, hass: Any, tool_input: Any, llm_context: Any
+        ) -> dict[str, Any]:
+            tool_args = getattr(tool_input, "tool_args", None)
+            if not isinstance(tool_args, dict):
+                tool_args = {}
+            try:
+                return await ai_actions.async_jma_queue(
+                    hass, self._runtime, tool_args
+                )
+            except Exception:  # noqa: BLE001 - the tool must never raise.
+                return {
+                    "success": False,
+                    "status": "tool_error",
+                    "message": "The queue tool could not be completed.",
+                    "error": "The queue tool could not be completed.",
+                }
+
+    class JMAAI(API):
+        """JMA AI API exposing ``jma.discover``, ``jma.play`` and ``jma.queue``.
+
+        The config entry's catalog manager and runtime are bound at
+        registration time so the tools always reflect the live integration
+        state (Card 2). Tool order is stable: discover, play, queue.
+        """
+
+        def __init__(self, *, hass: Any, catalog_manager: Any, runtime: Any) -> None:
             super().__init__(hass=hass, id=JMA_AI_API_ID, name=JMA_AI_API_NAME)
             self._catalog_manager = catalog_manager
+            self._runtime = runtime
 
         async def async_get_api_instance(self, llm_context: Any) -> Any:
             return APIInstance(
                 api=self,
                 api_prompt=JMA_AI_API_PROMPT,
                 llm_context=llm_context,
-                tools=[JmaDiscoverTool(self._catalog_manager)],
+                tools=[
+                    JmaDiscoverTool(self._catalog_manager),
+                    JmaPlayTool(self._runtime),
+                    JmaQueueTool(self._runtime),
+                ],
             )
 
     catalog_manager = entry.runtime_data.catalog_manager
-    api = JMAAI(hass=hass, catalog_manager=catalog_manager)
+    api = JMAAI(
+        hass=hass, catalog_manager=catalog_manager, runtime=entry.runtime_data
+    )
     return async_register_api(hass, api)
 
 
@@ -320,7 +421,7 @@ async def async_setup_entry(hass: Any, entry: Any) -> bool:
     )
     entry.runtime_data.async_bind_entry(entry, hass)
 
-    # Opt-in AI discovery tool (JMA AI P1 Card 1). Gated by enable_ai_tools
+    # Opt-in AI tools (JMA AI P1 Card 1 + Card 2). Gated by enable_ai_tools
     # (default OFF); the unregister handle is stored for teardown (Card 3 / D10).
     entry.runtime_data.ai_tools_unregister = _register_ai_tools(hass, entry, behavior)
 
@@ -383,8 +484,22 @@ async def async_migrate_entry(hass: Any, entry: Any) -> bool:
 
 
 async def async_unload_entry(hass: Any, entry: Any) -> bool:
-    """Unload one config entry; entry-owned background tasks are cancelled by HA."""
+    """Unload one config entry; entry-owned background tasks are cancelled by HA.
 
+    JMA AI P1 Card 3 (D10): when the optional AI tools are registered, invoke
+    the stored unregister handle so the entry leaves no stale JMAAI provider
+    in Home Assistant's LLM registry. Clearing the consumed handle keeps
+    unload idempotent (the real registry's unregister pops without a default)
+    and lets a reload — including a reload with ``enable_ai_tools`` still ON —
+    register cleanly instead of colliding with the previous registration.
+    """
+
+    runtime = getattr(entry, "runtime_data", None)
+    if runtime is not None:
+        unregister = runtime.ai_tools_unregister
+        if unregister is not None:
+            unregister()
+            runtime.ai_tools_unregister = None
     return True
 
 

@@ -35,8 +35,26 @@ from .search.items import first_nonempty, first_year
 JMA_AI_API_ID = "jma_ai"
 JMA_AI_API_NAME = "Jellyfin Media Assistant"
 
-# The single read-only tool exposed by this API (Card 1 / D2).
+# Read-only discovery tool exposed by this API (Card 1 / D2).
 JMA_DISCOVER_TOOL_NAME = "jma.discover"
+
+# Playback-control tools added by Card 2 (D2). They join the same JMAAI API
+# instance and stay behind the opt-in enable_ai_tools option (D5).
+JMA_PLAY_TOOL_NAME = "jma.play"
+JMA_QUEUE_TOOL_NAME = "jma.queue"
+
+# Canonical jma.play mode values offered to the LLM (Card 2).
+JMA_PLAY_MODES = ("play", "queue")
+
+# Canonical jma.queue action values offered to the LLM (Card 2 / AC5).
+JMA_QUEUE_ACTIONS = ("status", "shuffle", "repeat", "clear")
+
+# Canonical repeat_mode values for jma.queue action="repeat" (AC5).
+JMA_REPEAT_MODES = ("item", "queue", "off")
+
+# Hard cap on items a single jma.play call may queue (D8: shortfalls are
+# reported, never fabricated; the cap keeps payloads compact).
+JMA_PLAY_MAX_ITEMS = 20
 
 # Hard cap on returned items. Compact JSON only (RTX 5060Ti / 128k ctx): no
 # prose, at most this many flat catalog records per call.
@@ -120,11 +138,42 @@ JMA_DISCOVER_DESCRIPTION = (
     "Audio-only."
 )
 
+# Tool descriptions for the Card 2 playback/queue tools. Same compactness
+# budget and model-independence rule as JMA_DISCOVER_DESCRIPTION: no agent,
+# model, or backend identity is referenced.
+JMA_PLAY_DESCRIPTION = (
+    "Play or queue real catalog items. Pass item_ids (a list of real catalog "
+    "IDs from jma.discover); every ID is validated before anything is played "
+    "and unknown or stale IDs are reported, never fabricated. Alternatively "
+    "set similar_to_current=true to play songs similar to the currently "
+    "playing song (Audio-only genre-family similarity, reported as "
+    "similarity 'genre_family'). mode is 'play' (default: start playback) or "
+    "'queue' (add to the queue without starting). requested_count (1-20) is "
+    "how many items you want; if the catalog has fewer, the ones that exist "
+    "are played and requested/actual/shortfall are reported. media_player is "
+    "an optional player name; when it is missing or ambiguous the call fails "
+    "safely with candidates instead of guessing."
+)
+
+JMA_QUEUE_DESCRIPTION = (
+    "Control the playback queue of a media player. action is 'status' (read "
+    "the queue), 'shuffle' (shuffle it), 'repeat' (set repeat_mode to "
+    "'item', 'queue', or 'off'; repeat_mode is required for this action), or "
+    "'clear' (empty it). media_player is an optional player name; when it is "
+    "missing or ambiguous the call fails safely with candidates instead of "
+    "guessing. Returns JSON with the resulting queue snapshot (total_count, "
+    "items, repeat state) or status 'unavailable' when the queue service is "
+    "not configured."
+)
+
 # API-level prompt describing the tool surface.
 JMA_AI_API_PROMPT = (
     "Jellyfin Media Assistant AI tools. Use the jma.discover tool to find "
     "real catalog items by genre, media type, artist, year, or title text. "
-    "Read-only discovery; no playback control."
+    "Use the jma.play tool to start playback or add catalog items to the "
+    "queue, and the jma.queue tool to shuffle, set repeat, read status, or "
+    "clear the queue. Playback and queue changes only affect the selected "
+    "media player; nothing is fabricated and shortfalls are reported."
 )
 
 __all__ = [
@@ -136,7 +185,19 @@ __all__ = [
     "JMA_DISCOVER_MAX_ITEMS",
     "JMA_DISCOVER_MEDIA_TYPES",
     "JMA_DISCOVER_TOOL_NAME",
+    "JMA_PLAY_DESCRIPTION",
+    "JMA_PLAY_MAX_ITEMS",
+    "JMA_PLAY_MODES",
+    "JMA_PLAY_TOOL_NAME",
+    "JMA_QUEUE_ACTIONS",
+    "JMA_QUEUE_DESCRIPTION",
+    "JMA_QUEUE_TOOL_NAME",
+    "JMA_REPEAT_MODES",
     "build_discover_payload",
+    "build_play_payload",
+    "build_queue_payload",
+    "coerce_play_args",
+    "coerce_queue_args",
     "discover_item_fields",
     "discover_payload_from_manager",
     "discover_records_from_outcome",
@@ -538,3 +599,259 @@ def discover_payload_from_manager(
         similarity=similarity,
         filters=filters,
     )
+
+
+# ---------------------------------------------------------------------------
+# Card 2: pure argument coercion and payload helpers for jma.play / jma.queue
+# (HA-independent, mirroring the Card 1 discovery helpers above.)
+# ---------------------------------------------------------------------------
+
+
+def _clean_text(value: Any) -> str:
+    """Return a stripped string for LLM-supplied values (None-safe)."""
+
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def _coerce_bool(value: Any) -> bool | None:
+    """Coerce a JSON-ambiguous boolean; ``None`` means the value is invalid."""
+
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().casefold()
+        if text in ("true", "1", "yes", "y", "on"):
+            return True
+        if text in ("false", "0", "no", "n", "off"):
+            return False
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    return None
+
+
+def coerce_play_args(tool_args: Any) -> tuple[dict[str, Any], str | None]:
+    """Normalize ``jma.play`` tool arguments; returns ``(args, error)``.
+
+    Pure and HA-independent: the tool layer calls this before any service work
+    so malformed LLM arguments never raise. Accepts ``item_ids`` (a single id
+    string or a list, de-duplicated in first-seen order), ``similar_to_current``
+    (boolean, D6), ``mode`` (``play`` or ``queue``, default ``play``),
+    ``requested_count`` (integer 1..``JMA_PLAY_MAX_ITEMS``, D8) and
+    ``media_player`` (optional player phrase, resolved later per D11). At
+    least one of ``item_ids`` or ``similar_to_current`` is required.
+    """
+
+    if not isinstance(tool_args, dict):
+        return {}, "tool arguments must be a JSON object"
+
+    args: dict[str, Any] = {}
+
+    raw_ids = tool_args.get("item_ids")
+    item_ids: list[str] = []
+    if isinstance(raw_ids, str):
+        text = raw_ids.strip()
+        if text:
+            item_ids = [text]
+    elif isinstance(raw_ids, (list, tuple)):
+        seen: set[str] = set()
+        for value in raw_ids:
+            text = _clean_text(value)
+            if text and text not in seen:
+                seen.add(text)
+                item_ids.append(text)
+    if item_ids:
+        args["item_ids"] = item_ids
+
+    raw_similar = tool_args.get("similar_to_current")
+    if raw_similar is None:
+        similar = None
+    else:
+        similar = _coerce_bool(raw_similar)
+        if similar is None:
+            return {}, "similar_to_current must be a boolean"
+    if similar:
+        args["similar_to_current"] = True
+
+    if not args.get("item_ids") and not args.get("similar_to_current"):
+        return {}, "provide item_ids or set similar_to_current to true"
+
+    mode = _clean_text(tool_args.get("mode")).casefold() or "play"
+    if mode not in JMA_PLAY_MODES:
+        return {}, f"mode must be one of: {', '.join(JMA_PLAY_MODES)}"
+    args["mode"] = mode
+
+    if tool_args.get("requested_count") is not None:
+        raw_count = tool_args.get("requested_count")
+        coerced: int | None = None
+        if isinstance(raw_count, bool):
+            coerced = None
+        elif isinstance(raw_count, int):
+            coerced = raw_count
+        elif isinstance(raw_count, str):
+            try:
+                coerced = int(raw_count.strip())
+            except ValueError:
+                coerced = None
+        if coerced is None or coerced < 1 or coerced > JMA_PLAY_MAX_ITEMS:
+            return {}, f"requested_count must be an integer between 1 and {JMA_PLAY_MAX_ITEMS}"
+        args["requested_count"] = coerced
+
+    media_player = _clean_text(tool_args.get("media_player"))
+    if media_player:
+        args["media_player"] = media_player
+
+    return args, None
+
+
+def coerce_queue_args(tool_args: Any) -> tuple[dict[str, Any], str | None]:
+    """Normalize ``jma.queue`` tool arguments; returns ``(args, error)``.
+
+    ``action`` is required and must be one of ``JMA_QUEUE_ACTIONS``;
+    ``repeat_mode`` is required (and validated) for ``action="repeat"``;
+    ``media_player`` is an optional player phrase resolved later per D11.
+    """
+
+    if not isinstance(tool_args, dict):
+        return {}, "tool arguments must be a JSON object"
+
+    action = _clean_text(tool_args.get("action")).casefold()
+    if action not in JMA_QUEUE_ACTIONS:
+        return {}, f"action must be one of: {', '.join(JMA_QUEUE_ACTIONS)}"
+    args: dict[str, Any] = {"action": action}
+
+    if action == "repeat":
+        repeat_mode = _clean_text(tool_args.get("repeat_mode")).casefold()
+        if repeat_mode not in JMA_REPEAT_MODES:
+            return {}, f"repeat_mode must be one of: {', '.join(JMA_REPEAT_MODES)}"
+        args["repeat_mode"] = repeat_mode
+
+    media_player = _clean_text(tool_args.get("media_player"))
+    if media_player:
+        args["media_player"] = media_player
+
+    return args, None
+
+
+def build_play_payload(
+    *,
+    valid: bool,
+    play: bool,
+    status: str,
+    requested: int = 0,
+    actual: int = 0,
+    message: str = "",
+    items: Any = None,
+    media_player: str = "",
+    media_player_name: str = "",
+    similarity: str | None = None,
+    error: str | None = None,
+    candidates: Any = None,
+    missing_ids: Any = None,
+    stale_ids: Any = None,
+) -> dict[str, Any]:
+    """Build the compact JSON payload returned by ``jma.play``.
+
+    ``requested``/``actual``/``shortfall`` are the additive D8 counts: the
+    wrapper counts what was asked for and what genuinely existed in the
+    catalog; ``shortfall`` is never negative and items are never fabricated.
+    ``missing_ids``/``stale_ids`` are always present (empty lists when there
+    is nothing to report); other optional keys appear only when informative.
+    """
+
+    payload: dict[str, Any] = {
+        "valid": bool(valid),
+        "play": bool(play),
+        "status": status,
+        "requested": max(int(requested), 0),
+        "actual": max(int(actual), 0),
+    }
+    payload["shortfall"] = max(payload["requested"] - payload["actual"], 0)
+    if message:
+        payload["message"] = message
+    if media_player:
+        payload["media_player"] = media_player
+    if media_player_name:
+        payload["media_player_name"] = media_player_name
+    if similarity:
+        payload["similarity"] = similarity
+    if items:
+        payload["items"] = list(items)
+    if candidates:
+        payload["candidates"] = list(candidates)
+    payload["missing_ids"] = list(missing_ids or [])
+    payload["stale_ids"] = list(stale_ids or [])
+    if error:
+        payload["error"] = error
+    return payload
+
+
+def build_queue_payload(
+    *,
+    action: str,
+    resolution: Any,
+    result: Any,
+) -> dict[str, Any]:
+    """Build the compact JSON payload returned by ``jma.queue``.
+
+    ``resolution`` is the D11 player-resolution mapping (``entity_id``/
+    ``name``); ``result`` is the ``queue_control`` result mapping for the
+    executed action. ``result=None`` means the queue service was unavailable
+    (``queue_client is None``) and is reported as a 503 outcome (AC5). The
+    payload carries the post-op snapshot fields (AC5) flattened for the LLM
+    plus the nested ``snapshot`` for completeness.
+    """
+
+    resolution_map = resolution if isinstance(resolution, dict) else {}
+    payload: dict[str, Any] = {
+        "action": action,
+        "media_player": _clean_text(resolution_map.get("entity_id")),
+    }
+    media_player_name = _clean_text(resolution_map.get("name"))
+    if media_player_name:
+        payload["media_player_name"] = media_player_name
+
+    if not isinstance(result, dict):
+        payload.update(
+            {
+                "success": False,
+                "status": "unavailable",
+                "status_code": 503,
+                "message": "The Jellyfin Assist queue service is not available.",
+            }
+        )
+        return payload
+
+    queue_response = result.get("queue_response")
+    status_code = 0
+    if isinstance(queue_response, dict):
+        try:
+            status_code = int(queue_response.get("status", 0) or 0)
+        except (TypeError, ValueError):
+            status_code = 0
+
+    snapshot = {
+        "items": result.get("items", []),
+        "total_count": result.get("total_count"),
+        "current_item": result.get("current_item"),
+        "next_item": result.get("next_item"),
+        "current_position": result.get("current_position"),
+        "repeat_item": bool(result.get("repeat_item", False)),
+        "repeat_queue": bool(result.get("repeat_queue", False)),
+    }
+    payload.update(
+        {
+            "success": bool(result.get("success", False)),
+            "status": _clean_text(result.get("status")) or "unknown",
+            "status_code": status_code,
+            "message": _clean_text(result.get("message")),
+            "snapshot": snapshot,
+        }
+    )
+    for key in ("total_count", "repeat_item", "repeat_queue"):
+        if snapshot.get(key) is not None:
+            payload[key] = snapshot[key]
+    if snapshot["items"]:
+        payload["items"] = list(snapshot["items"])
+    return payload
