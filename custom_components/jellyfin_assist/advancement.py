@@ -321,17 +321,20 @@ async def _async_handle_album_completion(
     completed_item_id: str,
     repeat_queue: bool,
 ) -> dict[str, Any] | None:
-    """Detect album completion and handle announce/stop/repeat.
+    """Detect album completion (D1: detector only — no service side effects).
 
-    Called from the ``queue_complete`` branch after the final track of an
-    album has been marked complete.  Returns a result dict when the album
-    is fully complete, or ``None`` when the completed item does not belong
-    to a tracked album or the album is not yet finished.
+    Runs before ``async_next`` and is the album-completeness DETECTOR.  It
+    marks nothing and calls no service.  It returns a result dict when the
+    album is fully complete, or ``None`` when the completed item does not
+    belong to a tracked album or the album is not yet finished.  Under
+    ``repeat_queue`` it resets the album tracking so the wrapped second pass
+    re-marks completions (the stop + notification side effects live in
+    ``_async_process_completion`` after ``async_next`` and are gated on its
+    outcome.)
     """
     store = getattr(runtime, "album_tracking_store", None)
     client = runtime.client
     user_id = runtime.user_id
-    queue_client = runtime.queue_client
 
     if store is None or client is None or not user_id or not completed_item_id:
         return None
@@ -393,19 +396,6 @@ async def _async_handle_album_completion(
     if len(completed_ids) < total_tracks:
         return None
 
-    # Announce "Album complete".
-    try:
-        await hass.services.async_call(
-            "media_player",
-            "announce",
-            {"entity_id": player, "message": "Album complete"},
-            blocking=False,
-        )
-    except Exception:
-        _LOGGER.debug(
-            "Album complete: announce failed for %s", player, exc_info=True
-        )
-
     album_name = item_response.get("Album", "Album")
     result: dict[str, Any] = {
         "album_complete": True,
@@ -429,19 +419,9 @@ async def _async_handle_album_completion(
                 exc_info=True,
             )
         result["repeated"] = True
-    else:
-        # No repeat: stop the player — the album finished.
-        try:
-            await hass.services.async_call(
-                "media_player",
-                "stop",
-                {"entity_id": player},
-                blocking=False,
-            )
-        except Exception:
-            _LOGGER.debug(
-                "Album complete: stop failed for %s", player, exc_info=True
-            )
+    # else: no repeat — the stop + notification side effects are fired by
+    # ``_async_process_completion`` after ``async_next`` and gated on its
+    # genuine-exhaustion outcome (D1/D4).
 
     return result
 
@@ -704,11 +684,11 @@ async def _async_process_completion(
     await _async_mark_album_completion(runtime, current_id)
     await _async_mark_playlist_completion(runtime, current_id)
 
-    # Album completion check: if every track in the album has been marked
-    # complete, announce and either stop (no repeat) or reset tracking
-    # (repeat — the queue store has already wrapped the index to track 1,
-    # so ``async_next`` below will advance to track 1 and the caller will
-    # play it).
+    # Album completion check: the detector marks nothing and calls no
+    # service; it only reports whether the album is complete (and, under
+    # ``repeat_queue``, resets tracking so the wrapped second pass re-marks
+    # completions).  The stop + notification side effects are fired below,
+    # after ``async_next``, gated on its genuine-exhaustion outcome (D1).
     repeat_queue = bool(queue_body.get("repeat_queue", False))
 
     # Q6: repeat-queue wrap-around resets playlist tracking so the second
@@ -739,19 +719,6 @@ async def _async_process_completion(
         completed_item_id=current_id,
         repeat_queue=repeat_queue,
     )
-    if album_result is not None and not repeat_queue:
-        # No repeat: the album finished and the player was stopped.
-        # Do NOT advance the queue (``async_next`` would log queue_complete
-        # on an already-finished album).
-        runtime.last_queue_advancement = {
-            "player": player,
-            "status": "album_complete",
-            "completed": current_id,
-            "completion_method": completion_method,
-            "album": album_result,
-        }
-        runtime.playback_sessions.pop(player, None)
-        return
 
     try:
         next_response = await queue_client.async_next(player)
@@ -794,6 +761,62 @@ async def _async_process_completion(
         and next_item is None
         and upcoming_count == 0
     ):
+        # Genuine queue exhaustion (the store's authoritative advance
+        # cleared ``current``).  Exactly one of ``album_complete`` /
+        # ``queue_complete`` fires: the album branch requires the album to
+        # be complete AND no repeat (``repeat_queue`` wraps the queue, so it
+        # never exhausts; ``repeat_item`` re-sets ``current`` to the
+        # finished item, so ``next_item`` is not None and this branch is
+        # unreachable).
+        if (
+            album_result is not None
+            and not repeat_queue
+            and not bool(next_body.get("repeat_item", False))
+        ):
+            # D1: the album is complete and the queue is genuinely exhausted
+            # — stop the player and notify.  ``_async_mark_album_completion``
+            # already marked the finished track; the album sticky progress is
+            # preserved (D6).
+            try:
+                await hass.services.async_call(
+                    "media_player",
+                    "media_stop",
+                    {"entity_id": player},
+                    blocking=False,
+                )
+            except Exception:
+                _LOGGER.exception("Album complete: stop failed for %s", player)
+            try:
+                await hass.services.async_call(
+                    "persistent_notification",
+                    "create",
+                    {
+                        "title": "Album complete",
+                        "message": (
+                            f"Album complete\n\n"
+                            f"Album: {album_result.get('album_name', 'Album')}\n"
+                            f"Completed: {previous_title}\n"
+                            f"Player: {player_name} {player}"
+                        ),
+                    },
+                    blocking=False,
+                )
+            except Exception:
+                _LOGGER.exception(
+                    "Album complete: notification failed for %s", player
+                )
+            runtime.last_queue_advancement = {
+                "player": player,
+                "status": "album_complete",
+                "completed": (
+                    next_body.get("completed")
+                    or next_body.get("finished")
+                ),
+                "completion_method": completion_method,
+                "album": album_result,
+            }
+            runtime.playback_sessions.pop(player, None)
+            return
         runtime.last_queue_advancement = {
             "player": player,
             "status": "queue_complete",

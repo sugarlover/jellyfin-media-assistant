@@ -352,7 +352,11 @@ class TestResetOnPlay:
 class TestAlbumCompleteNoRepeat:
     """When the album is fully complete and repeat is off, announce 'Album complete' and stop."""
 
-    def test_announce_and_stop(self) -> None:
+    def test_detector_returns_result_no_service_calls(self) -> None:
+        # D1: the detector is side-effect free — it returns the album-complete
+        # result dict and calls NO service.  The stop + notification side
+        # effects now live in ``_async_process_completion`` after
+        # ``async_next`` (covered by the G-matrix).
         store = _FakeAlbumStore(completed={"t1", "t2"})
         runtime = _make_runtime(album_tracking_store=store)
         runtime.client = AsyncMock()
@@ -388,19 +392,9 @@ class TestAlbumCompleteNoRepeat:
         assert result["total_tracks"] == 2
         assert result["repeat_queue"] is False
         assert "repeated" not in result
-        # Announce was called
-        announce_calls = [
-            c for c in hass.services.calls
-            if c["domain"] == "media_player" and c["service"] == "announce"
-        ]
-        assert len(announce_calls) == 1
-        assert announce_calls[0]["data"]["message"] == "Album complete"
-        # Stop was called
-        stop_calls = [
-            c for c in hass.services.calls
-            if c["domain"] == "media_player" and c["service"] == "stop"
-        ]
-        assert len(stop_calls) == 1
+        # D1: the detector fires no service (stop/notify moved to
+        # _async_process_completion after async_next).
+        assert hass.services.calls == []
 
     def test_partial_album_returns_none(self) -> None:
         """When only some tracks are complete, the helper returns None (not done yet)."""
@@ -466,6 +460,10 @@ class TestAlbumCompleteRepeat:
     """When the album is fully complete and repeat is on, reset tracking for re-marking."""
 
     def test_repeat_resets_album_tracking(self) -> None:
+        # D1: under ``repeat_queue`` the detector keeps asserting
+        # ``reset_album`` + empty ids, and fires NO stop/notify service
+        # calls (the stop/notify live in ``_async_process_completion`` and
+        # are suppressed by the repeat gate).
         store = _FakeAlbumStore(completed={"t1", "t2"})
         runtime = _make_runtime(album_tracking_store=store)
         runtime.client = AsyncMock()
@@ -498,19 +496,8 @@ class TestAlbumCompleteRepeat:
         assert result["album_complete"] is True
         assert result["repeat_queue"] is True
         assert result["repeated"] is True
-        # Announce was called
-        announce_calls = [
-            c for c in hass.services.calls
-            if c["domain"] == "media_player" and c["service"] == "announce"
-        ]
-        assert len(announce_calls) == 1
-        assert announce_calls[0]["data"]["message"] == "Album complete"
-        # Stop was NOT called (playback continues)
-        stop_calls = [
-            c for c in hass.services.calls
-            if c["domain"] == "media_player" and c["service"] == "stop"
-        ]
-        assert len(stop_calls) == 0
+        # D1: NO service calls from the detector (playback continues).
+        assert hass.services.calls == []
         # Album tracking was reset
         assert store.reset_called_with == [("user-1", "album-1")]
         # Completed ids are now empty
