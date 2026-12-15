@@ -479,6 +479,44 @@ def test_coerce_play_args_rejects_bad_values() -> None:
     assert error
 
 
+def test_coerce_play_args_accepts_item_id_dict_shape() -> None:
+    # AC-2: top-level dict {id, name} -> extract id, normalized to a list.
+    args, error = ai_tools_module.coerce_play_args({"item_ids": {"id": "x", "name": "y"}})
+    assert error is None
+    assert args["item_ids"] == ["x"]
+
+
+def test_coerce_play_args_accepts_list_of_dicts() -> None:
+    # AC-3 (GAP A): list-of-dicts -> per-entry id/Id extraction (case-variant
+    # keys via first_nonempty), first-seen de-dup preserved.
+    args, error = ai_tools_module.coerce_play_args(
+        {"item_ids": [{"id": "a1", "name": "X"}, {"Id": "b2"}, {"id": "a1"}]}
+    )
+    assert error is None
+    assert args["item_ids"] == ["a1", "b2"]
+
+
+def test_coerce_play_args_rejects_malformed_id_entries() -> None:
+    # AC-4: any non-string, non-dict-with-id entry poisons the whole call —
+    # no partial extraction; the error must steer the LLM to jma.discover.
+    for tool_args in (
+        {"item_ids": {"nope": 1}},
+        {"item_ids": [["a1"]]},
+        {"item_ids": [{"nope": 1}]},
+        {"item_ids": [1]},
+        {"item_ids": [True]},
+        {"item_ids": [{"id": ""}]},
+        {"item_ids": [{"id": "  "}]},
+        {"item_ids": [{"id": 123}]},
+        {"item_ids": ["acc5_valid_id", {"nope": 1}]},
+    ):
+        args, error = ai_tools_module.coerce_play_args(tool_args)
+        assert args == {}, f"expected empty args for {tool_args!r}"
+        assert error is not None  # narrow: the loop below needs a str
+        assert "list of catalog ID strings" in error
+        assert "jma.discover" in error
+
+
 def test_coerce_queue_args_accepts_and_rejects() -> None:
     args, error = ai_tools_module.coerce_queue_args({"action": "Shuffle"})
     assert error is None
@@ -569,6 +607,44 @@ def test_play_valid_ids_reports_counts_and_queues_items(tmp_path, monkeypatch) -
     assert result["media_player"] == BEDROOM_TV
     assert len(played) == 1
     assert len([call for call in queue_client.calls if call[0] == "add"]) == 3
+
+
+def test_play_dict_item_ids_end_to_end_valid_play(tmp_path, monkeypatch) -> None:
+    # AC-5: LLM-emitted dict item_ids coerce through to real playback over the
+    # song_fixtures catalog; extracted IDs still pass the D7 catalog check.
+    catalog_items, native_items = song_fixtures(3)
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        queue_client=queue_client,
+        item_client=FakeItemClient(native_items),
+    )
+    spy_prepare(monkeypatch)
+    played = spy_play(monkeypatch)
+    tool = api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME]
+
+    result = call_play(
+        hass,
+        tool,
+        {
+            "item_ids": [
+                {"id": "rock-song-1", "name": "Rock Song 1"},
+                {"Id": "rock-song-2"},
+            ],
+            "requested_count": 2,
+        },
+    )
+
+    assert result["valid"] is True
+    assert result["play"] is True
+    assert result["requested"] == 2
+    assert result["actual"] == 2
+    assert result["shortfall"] == 0
+    assert result["media_player"] == BEDROOM_TV
+    assert len([call for call in queue_client.calls if call[0] == "add"]) == 2
+    assert len(played) == 1
 
 
 def test_play_missing_id_valid_false_zero_queue_calls(tmp_path, monkeypatch) -> None:

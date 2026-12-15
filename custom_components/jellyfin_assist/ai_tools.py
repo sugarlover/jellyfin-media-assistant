@@ -144,7 +144,8 @@ JMA_DISCOVER_DESCRIPTION = (
 # model, or backend identity is referenced.
 JMA_PLAY_DESCRIPTION = (
     "Play or queue real catalog items. Pass item_ids (a list of real catalog "
-    "IDs from jma.discover); every ID is validated before anything is played "
+    "IDs from jma.discover, e.g. item_ids: [\"acc5…\", \"acc8…\"); every ID is "
+    "validated before anything is played "
     "and unknown or stale IDs are reported, never fabricated. Alternatively "
     "set similar_to_current=true to play songs similar to the currently "
     "playing song (Audio-only genre-family similarity, reported as "
@@ -649,12 +650,74 @@ def _coerce_bool(value: Any) -> bool | None:
     return None
 
 
+def _extract_item_id(value: Any) -> str | None:
+    """Extract a usable catalog ID from one raw ``item_ids`` entry.
+
+    Accepts a plain string (stripped; empty/whitespace-only -> ``None``) or a
+    dict carrying a non-empty ``id``/``Id`` (via existing ``first_nonempty``).
+    Any other shape (bare int/bool, nested list, dict without a usable id,
+    id that is not a non-empty string) is malformed per the D6 contract and
+    yields ``None`` so the whole call errors instead of partial extraction.
+    Downstream catalog validation in the action layer is unchanged.
+    """
+
+    if isinstance(value, str):
+        text = value.strip()
+        return text or None
+    if isinstance(value, dict):
+        extracted = first_nonempty(value, "id", "Id")
+        if extracted is None:
+            return None
+        return extracted
+    return None
+
+
+def _coerce_item_ids(
+    raw_ids: Sequence[Any],
+) -> tuple[list[str], str | None]:
+    """Reduce a raw ``item_ids`` sequence to de-duplicated catalog ID strings.
+
+    Returns ``(ids, None)`` on success.  Empty/whitespace-only plain strings
+    are dropped (pre-existing behavior); any entry that is not a plain
+    string and not a dict carrying a usable non-empty ``id``/``Id`` poisons
+    the whole call: ``([], shape_error)`` is returned so the caller reports
+    the D6 shape-specific error with no partial extraction.
+    """
+
+    seen: set[str] = set()
+    item_ids: list[str] = []
+    for value in raw_ids:
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                continue
+        else:
+            text = _extract_item_id(value)
+            if text is None:
+                return [], _ITEM_IDS_SHAPE_ERROR
+        if text not in seen:
+            seen.add(text)
+            item_ids.append(text)
+    return item_ids, None
+
+
+_ITEM_IDS_SHAPE_ERROR = (
+    "item_ids must be a list of catalog ID strings (not objects); "
+    "pass the catalog IDs from jma.discover"
+)
+
+
 def coerce_play_args(tool_args: Any) -> tuple[dict[str, Any], str | None]:
     """Normalize ``jma.play`` tool arguments; returns ``(args, error)``.
 
     Pure and HA-independent: the tool layer calls this before any service work
     so malformed LLM arguments never raise. Accepts ``item_ids`` (a single id
-    string or a list, de-duplicated in first-seen order), ``similar_to_current``
+    string, a list of id strings, a single ``{"id": ...}`` dict, or a list of
+    such dicts; dict entries are reduced to their ``id``/``Id`` value via
+    ``first_nonempty``, de-duplicated in first-seen order). Any entry that is
+    not a plain string or a dict carrying a non-empty string ``id``/``Id``
+    makes the whole call return ``({}, <shape-specific error>)`` — no partial
+    extraction. Likewise, ``similar_to_current``
     (boolean, D6), ``mode`` (``play`` or ``queue``, default ``play``),
     ``requested_count`` (integer 1..``JMA_PLAY_MAX_ITEMS``, D8) and
     ``media_player`` (optional player phrase, resolved later per D11). At
@@ -672,13 +735,11 @@ def coerce_play_args(tool_args: Any) -> tuple[dict[str, Any], str | None]:
         text = raw_ids.strip()
         if text:
             item_ids = [text]
-    elif isinstance(raw_ids, (list, tuple)):
-        seen: set[str] = set()
-        for value in raw_ids:
-            text = _clean_text(value)
-            if text and text not in seen:
-                seen.add(text)
-                item_ids.append(text)
+    elif isinstance(raw_ids, (dict, list, tuple)):
+        sequence = [raw_ids] if isinstance(raw_ids, dict) else raw_ids
+        item_ids, error = _coerce_item_ids(sequence)
+        if error is not None:
+            return {}, error
     if item_ids:
         args["item_ids"] = item_ids
 
