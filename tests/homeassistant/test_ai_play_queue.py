@@ -517,6 +517,151 @@ def test_coerce_play_args_rejects_malformed_id_entries() -> None:
         assert "jma.discover" in error
 
 
+# ---------------------------------------------------------------------------
+# ID-keyed mapping form (plan 2026-12-15-jma-play-id-mapping-fix, D1-D5)
+# ---------------------------------------------------------------------------
+
+
+def test_coerce_play_args_accepts_id_keyed_mapping_live_shape() -> None:
+    # Live 2026-12-15 repro: Swift 1.5 passed an ID-keyed mapping under
+    # item_ids; every call returned invalid_args. D1: accepted as a
+    # top-level dict; IDs taken from the keys in insertion order.
+    args, error = ai_tools_module.coerce_play_args(
+        {
+            "item_ids": {
+                "acc5b147028a3c1102dc1eb842abf536": "",
+                "bc9d1fc3867983e147afcd3355e26450": "",
+            },
+            "mode": "play",
+        }
+    )
+    assert error is None
+    assert args["item_ids"] == [
+        "acc5b147028a3c1102dc1eb842abf536",
+        "bc9d1fc3867983e147afcd3355e26450",
+    ]
+    assert args["mode"] == "play"
+
+
+def test_coerce_play_args_accepts_single_and_null_id_mappings() -> None:
+    # Single-ID mapping and null-valued mapping (D1b: "" or None).
+    args, error = ai_tools_module.coerce_play_args(
+        {"item_ids": {"acc5b147028a3c1102dc1eb842abf536": ""}}
+    )
+    assert error is None
+    assert args["item_ids"] == ["acc5b147028a3c1102dc1eb842abf536"]
+
+    args, error = ai_tools_module.coerce_play_args(
+        {"item_ids": {"bc9d1fc3867983e147afcd3355e26450": None}}
+    )
+    assert error is None
+    assert args["item_ids"] == ["bc9d1fc3867983e147afcd3355e26450"]
+
+    # Insertion order is the only order a dict carries — it is preserved.
+    args, error = ai_tools_module.coerce_play_args(
+        {
+            "item_ids": {
+                "bc9d1fc3867983e147afcd3355e26450": "",
+                "acc5b147028a3c1102dc1eb842abf536": "",
+            }
+        }
+    )
+    assert error is None
+    assert args["item_ids"] == [
+        "bc9d1fc3867983e147afcd3355e26450",
+        "acc5b147028a3c1102dc1eb842abf536",
+    ]
+
+
+def test_coerce_play_args_rejects_non_mapping_dicts() -> None:
+    # D1a-D1d: any dict that is not a pure ID-keyed mapping falls back to
+    # the D6 shape rejection — no partial extraction.
+    for tool_args in (
+        {"item_ids": {"id": ""}},
+        {"item_ids": {"Id": ""}},
+        {"item_ids": {"id": "", "acc5b147028a3c1102dc1eb842abf536": ""}},
+        {"item_ids": {"nope": 1}},
+        {"item_ids": {"id": "", "name": "Some song"}},
+        {"item_ids": {"acc5b147028a3c1102dc1eb842abf536": "", "not_a_hex_id": "x"}},
+        {"item_ids": {"foo": "bar", "baz": 1}},
+    ):
+        args, error = ai_tools_module.coerce_play_args(tool_args)
+        assert args == {}, f"expected empty args for {tool_args!r}"
+        assert error is not None
+        assert "list of catalog ID strings" in error
+        assert "jma.discover" in error
+        assert "(a list is preferred)" in error  # D3
+
+
+def test_coerce_play_args_empty_item_ids_keeps_existing_errors() -> None:
+    # Absent item_ids: the pre-existing "provide item_ids" error is kept.
+    _args, error = ai_tools_module.coerce_play_args({})
+    assert error == "provide item_ids or set similar_to_current to true"
+
+    # Empty mapping dict: not a mapping (D1d) — falls back to the existing
+    # D6 shape rejection, unchanged.
+    _args, error = ai_tools_module.coerce_play_args({"item_ids": {}})
+    assert error is not None
+    assert "list of catalog ID strings" in error
+    assert "(a list is preferred)" in error
+
+
+def test_coerce_play_args_existing_item_ids_forms_unchanged() -> None:
+    # D5: single string, list of strings, ID dict, and list of ID dicts
+    # all keep passing unchanged.
+    args, error = ai_tools_module.coerce_play_args({"item_ids": "a"})
+    assert error is None
+    assert args["item_ids"] == ["a"]
+
+    args, error = ai_tools_module.coerce_play_args({"item_ids": ["a"]})
+    assert error is None
+    assert args["item_ids"] == ["a"]
+
+    args, error = ai_tools_module.coerce_play_args({"item_ids": [{"id": "a"}]})
+    assert error is None
+    assert args["item_ids"] == ["a"]
+
+    args, error = ai_tools_module.coerce_play_args({"item_ids": [{"id": "a"}, "b"]})
+    assert error is None
+    assert args["item_ids"] == ["a", "b"]
+
+
+def test_play_id_keyed_mapping_stale_id_reports_stale_not_playback(tmp_path, monkeypatch) -> None:
+    # Stale-ID path through the mapping form: coerce_play_args succeeds;
+    # the downstream action layer reports stale_ids, not playback.
+    catalog_items, native_items = song_fixtures(2)
+    stale_id = "acc5b147028a3c1102dc1eb842abf536"
+    catalog_items = catalog_items + (
+        {
+            "Id": stale_id,
+            "Name": "Live Stale Song",
+            "Type": "Audio",
+            "Genres": ["Rock"],
+            "ProductionYear": 1991,
+        },
+    )
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        queue_client=queue_client,
+        item_client=FakeItemClient(native_items),
+    )
+    spy_prepare(monkeypatch)
+    played = spy_play(monkeypatch)
+    tool = api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME]
+
+    result = call_play(hass, tool, {"item_ids": {stale_id: ""}})
+
+    assert result["valid"] is False
+    assert result["play"] is False
+    assert result["stale_ids"] == [stale_id]
+    assert result["missing_ids"] == []
+    assert queue_client.calls == []
+    assert played == []
+
+
 def test_coerce_queue_args_accepts_and_rejects() -> None:
     args, error = ai_tools_module.coerce_queue_args({"action": "Shuffle"})
     assert error is None

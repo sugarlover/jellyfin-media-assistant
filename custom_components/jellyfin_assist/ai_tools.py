@@ -24,6 +24,7 @@ preserved exactly for query-only calls.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any, Mapping, Sequence
 
@@ -703,8 +704,36 @@ def _coerce_item_ids(
 
 _ITEM_IDS_SHAPE_ERROR = (
     "item_ids must be a list of catalog ID strings (not objects); "
-    "pass the catalog IDs from jma.discover"
+    "pass the catalog IDs from jma.discover (a list is preferred)"
 )
+# A Jellyfin item ID key: exactly 32 hex characters (D1c). Named so a
+# future ID-shape change widens one constant, not scattered regexes.
+_ITEM_ID_KEY_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+
+
+def _is_id_keyed_mapping(raw_ids: dict[str, Any]) -> bool:
+    """Return ``True`` when ``raw_ids`` is a top-level ID-keyed mapping (D1).
+
+    A top-level ``item_ids`` dict is accepted as an ID-keyed mapping ONLY
+    when all four conditions hold: (a) no ``"id"`` and no ``"Id"`` key is
+    present (key presence, not value — ``{"id": ""}`` is rejected); (b)
+    every value is ``""`` or ``None``; (c) every key is a string matching
+    ``_ITEM_ID_KEY_RE``; (d) the dict has at least one key (an empty dict
+    falls through to the existing "provide item_ids" / D6 handling). Any
+    other dict is not a mapping and falls through to the D6 shape
+    rejection unchanged (no partial extraction).
+    """
+
+    if not raw_ids:
+        return False
+    if "id" in raw_ids or "Id" in raw_ids:
+        return False
+    for key, value in raw_ids.items():
+        if value not in ("", None):
+            return False
+        if not isinstance(key, str) or _ITEM_ID_KEY_RE.fullmatch(key) is None:
+            return False
+    return True
 
 
 def coerce_play_args(tool_args: Any) -> tuple[dict[str, Any], str | None]:
@@ -712,8 +741,10 @@ def coerce_play_args(tool_args: Any) -> tuple[dict[str, Any], str | None]:
 
     Pure and HA-independent: the tool layer calls this before any service work
     so malformed LLM arguments never raise. Accepts ``item_ids`` (a single id
-    string, a list of id strings, a single ``{"id": ...}`` dict, or a list of
-    such dicts; dict entries are reduced to their ``id``/``Id`` value via
+    string, a list of id strings, a single ``{"id": ...}`` dict, a list of
+    such dicts, or a top-level ID-keyed mapping ``{"<id>": ""}`` (D1) whose
+    keys are the catalog IDs in insertion order; dict entries are reduced to
+    their ``id``/``Id`` value via
     ``first_nonempty``, de-duplicated in first-seen order). Any entry that is
     not a plain string or a dict carrying a non-empty string ``id``/``Id``
     makes the whole call return ``({}, <shape-specific error>)`` — no partial
@@ -736,7 +767,13 @@ def coerce_play_args(tool_args: Any) -> tuple[dict[str, Any], str | None]:
         if text:
             item_ids = [text]
     elif isinstance(raw_ids, (dict, list, tuple)):
-        sequence = [raw_ids] if isinstance(raw_ids, dict) else raw_ids
+        if isinstance(raw_ids, dict) and _is_id_keyed_mapping(raw_ids):
+            # D1: top-level ID-keyed mapping — the IDs are the keys, in
+            # insertion order; de-dup and D6 all-or-nothing handling stay in
+            # _coerce_item_ids downstream.
+            sequence: Sequence[Any] = list(raw_ids.keys())
+        else:
+            sequence = [raw_ids] if isinstance(raw_ids, dict) else raw_ids
         item_ids, error = _coerce_item_ids(sequence)
         if error is not None:
             return {}, error
