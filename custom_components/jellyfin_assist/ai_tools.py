@@ -24,12 +24,13 @@ preserved exactly for query-only calls.
 
 from __future__ import annotations
 
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Mapping, Sequence
 
 from .search import CatalogUnavailableError
 from .search.catalog_index import _normalize_media_type
 from .search.genre_normalizer import normalize_genre_name
-from .search.items import first_nonempty, first_year
+from .search.items import first_artist, first_nonempty, first_year
 
 # Stable identifiers for the opt-in AI API (Card 1 / D1, D5).
 JMA_AI_API_ID = "jma_ai"
@@ -353,6 +354,7 @@ def _filter_records(
     media_type: str | None,
     artist: str,
     year: int | None,
+    album: str = "",
 ) -> list[Any]:
     """Filter catalog index records by structured discovery criteria.
 
@@ -361,10 +363,13 @@ def _filter_records(
     items. All supplied criteria combine conjunctively (AND). Genre matching
     is variant-tolerant (see ``_genre_matches``); artist matching is
     case-insensitive exact-name equality over every artist key the item shape
-    uses; year matching compares coerced integer years.
+    uses; year matching compares coerced integer years; album matching is
+    case-insensitive exact-title equality on the item's Album field (the
+    Album→track child lookup the recovery hook needs for ALBUM_PLAY).
     """
 
     matched: list[Any] = []
+    album_normalized = album.casefold() if album else ""
     for record in index.records:
         item = getattr(record, "item", None)
         if not isinstance(item, dict):
@@ -377,6 +382,10 @@ def _filter_records(
                 else None
             )
             if record_media_type != media_type:
+                continue
+        if album_normalized:
+            album_name = _album_name(item)
+            if not album_name or album_name.casefold() != album_normalized:
                 continue
         if genre:
             genres = item.get("Genres") or item.get("genres") or []
@@ -493,6 +502,7 @@ def discover_payload_from_manager(
     media_type: Any = None,
     artist: Any = None,
     year: Any = None,
+    album: Any = None,
     limit: Any = None,
 ) -> dict[str, Any]:
     """Build the ``jma.discover`` payload from a catalog manager.
@@ -518,10 +528,15 @@ def discover_payload_from_manager(
     query_text = query if isinstance(query, str) else ""
     genre_text = genre.strip() if isinstance(genre, str) else ""
     artist_text = artist.strip() if isinstance(artist, str) else ""
+    album_text = album.strip() if isinstance(album, str) else ""
     media_resolved = _resolve_media_type(media_type)
     year_value = _coerce_year(year)
     structured = bool(
-        genre_text or media_resolved or artist_text or year_value is not None
+        genre_text
+        or media_resolved
+        or artist_text
+        or year_value is not None
+        or album_text
     )
 
     filters: dict[str, Any] | None = None
@@ -536,6 +551,8 @@ def discover_payload_from_manager(
             filters["artist"] = artist_text
         if year_value is not None:
             filters["year"] = year_value
+        if album_text:
+            filters["album"] = album_text
         similarity = "genre_filter" if genre_text else "exact_filter"
 
     if manager is None:
@@ -583,6 +600,7 @@ def discover_payload_from_manager(
             media_type=media_resolved,
             artist=artist_text,
             year=year_value,
+            album=album_text,
         )
     except Exception:  # noqa: BLE001 - the tool must never raise into the LLM.
         return build_discover_payload(
@@ -855,3 +873,142 @@ def build_queue_payload(
     if snapshot["items"]:
         payload["items"] = list(snapshot["items"])
     return payload
+
+
+@dataclass(frozen=True)
+class SelectionResult:
+    """The outcome of a pure semantic selection over raw catalog items.
+
+    ``item_ids`` is the ordered list of real catalog item IDs the caller
+    should queue/play. ``album_count`` and ``artist_count`` summarize the
+    cross-album/cross-artist spread (A2). ``selected_type`` is the media
+    type of the selected item (for movie single-item selection, A3).
+    Nothing is fabricated: ``item_ids`` is always a subset of the input.
+    """
+
+    kind: str
+    available: bool
+    item_ids: list[str]
+    requested_count: int
+    album_count: int
+    artist_count: int
+    selected_type: str | None
+    shortfall: int
+
+
+def _album_name(item: dict[str, Any]) -> str | None:
+    """Return the first useful album value from a raw catalog item."""
+    return first_nonempty(item, "album", "Album")
+
+
+def selection_from_discover(
+    items: Sequence[Mapping[str, Any]],
+    *,
+    count: int,
+    kind: str,
+) -> SelectionResult:
+    """Select real catalog items for a subjective request.
+
+    Pure and Home Assistant-independent: operates on raw catalog item
+    mappings (Jellyfin shape with ``Id``/``Name``/``Type``/``Genres``/
+    ``Album``/``Artists``) as produced by on-demand ``jma.discover``
+    retrieval. It never mutates state and never fabricates items —
+    ``item_ids`` is always a subset of the input ``ids``.
+
+    A2 (track selection): for ``kind="track"``, select up to ``count``
+    distinct Audio track IDs spreading across distinct albums and artists
+    (round-robin by album then artist so no single album/artist dominates).
+
+    A3 (movie single-item): for ``kind="movie"``, select at most one Movie
+    item — a single playback target, not a queue.
+    """
+    count = max(int(count), 0)
+    albums: set[str] = set()
+    artists: set[str] = set()
+
+    if kind == "movie":
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            if first_nonempty(item, "Type", "type") == "Movie":
+                item_id = first_nonempty(item, "Id", "id")
+                if not item_id:
+                    continue
+                album = _album_name(dict(item))
+                if album:
+                    albums.add(album)
+                artist = first_artist(dict(item))
+                if artist:
+                    artists.add(artist)
+                return SelectionResult(
+                    kind="movie",
+                    available=True,
+                    item_ids=[item_id],
+                    requested_count=count,
+                    album_count=len(albums),
+                    artist_count=len(artists),
+                    selected_type="Movie",
+                    shortfall=max(count - 1, 0),
+                )
+        return SelectionResult(
+            kind="movie",
+            available=False,
+            item_ids=[],
+            requested_count=count,
+            album_count=0,
+            artist_count=0,
+            selected_type=None,
+            shortfall=count,
+        )
+
+    # kind == "track": distinct Audio tracks spanning distinct albums/artists.
+    # Group tracks per (album, artist) cell so a request for N tracks draws
+    # across N distinct cells before a second track from the same cell
+    # (round-robin spread — no single album/artist dominates).
+    seen: set[str] = set()
+    buckets: dict[tuple[str | None, str | None], list[str]] = {}
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        if first_nonempty(item, "Type", "type") != "Audio":
+            continue
+        item_id = first_nonempty(item, "Id", "id")
+        if not item_id or item_id in seen:
+            continue
+        seen.add(item_id)
+        album = _album_name(dict(item))
+        artist = first_artist(dict(item))
+        key = (album, artist.casefold() if artist else None)
+        buckets.setdefault(key, []).append(item_id)
+
+    ordered: list[str] = []
+    cells = list(buckets.values())
+    # Round-robin: repeatedly take the head of each non-empty cell.
+    guard = 0
+    while len(ordered) < count:
+        progressed = False
+        for cell in cells:
+            if len(ordered) >= count:
+                break
+            if cell:
+                ordered.append(cell.pop(0))
+                progressed = True
+        if not progressed:
+            break
+        guard += 1
+        if guard > len(items) + 1:  # terminate (no cell had a track)
+            break
+
+    selected_albums = {key[0] for key in buckets if key[0] is not None}
+    selected_artists = {key[1] for key in buckets if key[1] is not None}
+    shortfall = max(count - len(ordered), 0)
+    return SelectionResult(
+        kind="track",
+        available=bool(ordered),
+        item_ids=list(ordered),
+        requested_count=count,
+        album_count=len(selected_albums),
+        artist_count=len(selected_artists),
+        selected_type=None,
+        shortfall=shortfall,
+    )

@@ -57,6 +57,11 @@ class JellyfinAssistRuntime:
     # means AI tools are not registered (the default, opt-in state). Consumed
     # on teardown / by later cards (D10).
     ai_tools_unregister: "Callable[[], None] | None" = None
+    # Recursion guard (D2): context ids currently inside an AI recovery hook.
+    # A recovery in flight for a given context id refuses a second recovery
+    # on that same id (exactly-once, no recursion). Added before recovery and
+    # removed in a ``finally`` block. Empty in the AI-off path.
+    ai_recovery_in_flight: set[str] = field(default_factory=set)
     _config_entry: "Any | None" = field(default=None, repr=False)
     _hass: "Any | None" = field(default=None, repr=False)
 

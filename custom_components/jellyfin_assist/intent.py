@@ -79,7 +79,46 @@ class JellyfinAssistIntentHandler(intent.IntentHandler):
 
         response = intent_obj.create_response()
         response.async_set_speech(_speech_from_result(result))
+
+        replacement_speech = await _maybe_run_ai_recovery(
+            self.intent_type,
+            _slot_values(intent_obj),
+            result,
+            intent_obj,
+        )
+        if replacement_speech is not None:
+            response.async_set_speech(replacement_speech)
         return response
+
+
+async def _maybe_run_ai_recovery(
+    intent_type: str,
+    slots: dict[str, Any],
+    result: Mapping[str, Any],
+    intent_obj: intent.Intent,
+) -> str | None:
+    """Run the Phase 2 AI recovery hook, lazily.
+
+    The :mod:`ai_recovery` module (which imports the AI action/discovery
+    machinery) is only imported when this intent is one of the four music
+    play-start intents, so the AI-off / non-music paths never touch it. The
+    hook itself re-checks the AI-enabled flag and the dedup/recursion
+    predicates (D2/D3) and returns ``None`` to leave the native response
+    untouched.
+    """
+    # Lazy import: keeps the AI-off and every non-play-start path free of any
+    # AI module import (byte-identical output, zero AI calls).
+    from .ai_recovery import RECOVERY_PLAY_INTENTS, async_run_ai_recovery
+
+    if intent_type not in RECOVERY_PLAY_INTENTS:
+        return None
+    return await async_run_ai_recovery(
+        intent_obj.hass,
+        intent_type,
+        slots,
+        result,
+        intent_obj.context,
+    )
 
 
 async def async_setup_intents(hass: HomeAssistant) -> None:
