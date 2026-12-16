@@ -654,22 +654,49 @@ def _coerce_bool(value: Any) -> bool | None:
 def _extract_item_id(value: Any) -> str | None:
     """Extract a usable catalog ID from one raw ``item_ids`` entry.
 
-    Accepts a plain string (stripped; empty/whitespace-only -> ``None``) or a
-    dict carrying a non-empty ``id``/``Id`` (via existing ``first_nonempty``).
-    Any other shape (bare int/bool, nested list, dict without a usable id,
-    id that is not a non-empty string) is malformed per the D6 contract and
-    yields ``None`` so the whole call errors instead of partial extraction.
-    Downstream catalog validation in the action layer is unchanged.
+    Accepts a plain string (stripped; empty/whitespace-only -> ``None``), a
+    tagged string ``{"__type__": "string", "value": "<id>"}`` (value stripped;
+    empty/whitespace-only/non-string -> ``None``), or a dict carrying a
+    non-empty ``id``/``Id`` (via existing ``first_nonempty``). Any other shape
+    (bare int/bool, nested list, dict without a usable id, id that is not a
+    non-empty string) is malformed per the D6 contract and yields ``None``
+    so the whole call errors instead of partial extraction. Downstream
+    catalog validation in the action layer is unchanged.
     """
 
     if isinstance(value, str):
         text = value.strip()
         return text or None
     if isinstance(value, dict):
+        if value.get("__type__") == "string":
+            raw = value.get("value")
+            if isinstance(raw, str):
+                text = raw.strip()
+                return text or None
+            return None
         extracted = first_nonempty(value, "id", "Id")
         if extracted is None:
             return None
         return extracted
+    return None
+
+
+def _expand_tagged_array(value: Any) -> Sequence[Any] | None:
+    """Return the raw items of a tagged array entry, else ``None``.
+
+    A tagged array is a dict ``{"__type__": "array", "items": [...]}`` whose
+    ``items`` is a list. Such entries are spliced positionally into the
+    surrounding sequence so each item goes through the same D6 all-or-nothing
+    extraction; any other entry is not a tagged array and passes through
+    unchanged.
+    """
+
+    if (
+        isinstance(value, dict)
+        and value.get("__type__") == "array"
+        and isinstance(value.get("items"), list)
+    ):
+        return value["items"]
     return None
 
 
@@ -680,14 +707,24 @@ def _coerce_item_ids(
 
     Returns ``(ids, None)`` on success.  Empty/whitespace-only plain strings
     are dropped (pre-existing behavior); any entry that is not a plain
-    string and not a dict carrying a usable non-empty ``id``/``Id`` poisons
-    the whole call: ``([], shape_error)`` is returned so the caller reports
-    the D6 shape-specific error with no partial extraction.
+    string, not a dict carrying a usable non-empty ``id``/``Id``, not a
+    tagged string ``{"__type__": "string", "value": "<id>"}``, and not a
+    tagged array ``{"__type__": "array", "items": [...]}`` whose items all
+    resolve poisons the whole call: ``([], shape_error)`` is returned so the
+    caller reports the D6 shape-specific error with no partial extraction.
     """
+
+    expanded: list[Any] = []
+    for value in raw_ids:
+        items = _expand_tagged_array(value)
+        if items is not None:
+            expanded.extend(items)
+        else:
+            expanded.append(value)
 
     seen: set[str] = set()
     item_ids: list[str] = []
-    for value in raw_ids:
+    for value in expanded:
         if isinstance(value, str):
             text = value.strip()
             if not text:
@@ -742,12 +779,16 @@ def coerce_play_args(tool_args: Any) -> tuple[dict[str, Any], str | None]:
     Pure and HA-independent: the tool layer calls this before any service work
     so malformed LLM arguments never raise. Accepts ``item_ids`` (a single id
     string, a list of id strings, a single ``{"id": ...}`` dict, a list of
-    such dicts, or a top-level ID-keyed mapping ``{"<id>": ""}`` (D1) whose
-    keys are the catalog IDs in insertion order; dict entries are reduced to
+    such dicts, a top-level ID-keyed mapping ``{"<id>": ""}`` (D1) whose
+    keys are the catalog IDs in insertion order, dict entries are reduced to
     their ``id``/``Id`` value via
-    ``first_nonempty``, de-duplicated in first-seen order). Any entry that is
-    not a plain string or a dict carrying a non-empty string ``id``/``Id``
-    makes the whole call return ``({}, <shape-specific error>)`` — no partial
+    ``first_nonempty``; a tagged string ``{"__type__": "string",
+    "value": "<id>"}`` and a tagged array ``{"__type__": "array",
+    "items": [...]}`` (also in lists) are normalized to ID strings the same
+    way), de-duplicated in first-seen order. Any entry that is
+    not a plain string, a dict carrying a non-empty string ``id``/``Id``, a
+    resolvable tagged string, or a tagged array whose items all resolve makes
+    the whole call return ``({}, <shape-specific error>)`` — no partial
     extraction. Likewise, ``similar_to_current``
     (boolean, D6), ``mode`` (``play`` or ``queue``, default ``play``),
     ``requested_count`` (integer 1..``JMA_PLAY_MAX_ITEMS``, D8) and

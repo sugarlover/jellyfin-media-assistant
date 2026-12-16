@@ -8,6 +8,9 @@ import sys
 from types import ModuleType, SimpleNamespace
 from typing import Any
 
+# Mirrors homeassistant.components.conversation.const.HOME_ASSISTANT_AGENT.
+HOME_ASSISTANT_AGENT = "conversation.home_assistant"
+
 
 class _Marker:
     def __init__(self, key: Any, default: Any = None) -> None:
@@ -107,11 +110,25 @@ class IntentHandleError(Exception):
     pass
 
 
+class IntentResponseErrorCode:
+    """Subset of homeassistant.helpers.intent.IntentResponseErrorCode."""
+
+    NO_INTENT_MATCH = "no_intent_match"
+    NO_VALID_TARGETS = "no_valid_targets"
+    FAILED_TO_HANDLE = "failed_to_handle"
+    UNKNOWN = "unknown"
+
+
 class IntentResponse:
     def __init__(self, language: str = "en", intent: Any = None) -> None:
         self.language = language
         self.intent = intent
         self.speech: dict[str, dict[str, Any]] = {}
+        # Mirrors homeassistant.helpers.intent.IntentResponse.error_code:
+        # set directly to a NO_VALID_TARGETS marker so the Assist pipeline
+        # consults the configured conversation agent (the response type
+        # stays ACTION_DONE; async_set_error is deliberately not modelled).
+        self.error_code: Any = None
 
     def async_set_speech(self, speech: str, speech_type: str = "plain", extra_data: Any = None) -> None:
         self.speech[speech_type] = {"speech": speech, "extra_data": extra_data}
@@ -125,11 +142,17 @@ class Intent:
         *,
         context: Any = None,
         language: str = "en",
+        conversation_agent_id: str | None = HOME_ASSISTANT_AGENT,
+        text_input: str | None = None,
     ) -> None:
         self.hass = hass
         self.slots = slots or {}
         self.context = context
         self.language = language
+        # The built-in (local-only) agent is the default: stub Intents model
+        # the local pipeline unless a test sets a configured AI agent id.
+        self.conversation_agent_id = conversation_agent_id
+        self.text_input = text_input
 
     def create_response(self) -> IntentResponse:
         return IntentResponse(language=self.language, intent=self)
@@ -341,6 +364,7 @@ def install_homeassistant_stubs() -> None:
     intent.IntentHandler = IntentHandler
     intent.IntentResponse = IntentResponse
     intent.IntentHandleError = IntentHandleError
+    intent.IntentResponseErrorCode = IntentResponseErrorCode
 
     llm = ModuleType("homeassistant.helpers.llm")
     llm.LLMContext = LLMContext
@@ -435,6 +459,10 @@ def install_homeassistant_stubs() -> None:
 
     components = ModuleType("homeassistant.components")
     diagnostics = ModuleType("homeassistant.components.diagnostics")
+    conversation = ModuleType("homeassistant.components.conversation")
+    conversation_const = ModuleType("homeassistant.components.conversation.const")
+    conversation_const.HOME_ASSISTANT_AGENT = HOME_ASSISTANT_AGENT
+    conversation.const = conversation_const
 
     def async_redact_data(data: dict[str, Any], keys: set[str]) -> dict[str, Any]:
         return {key: ("**REDACTED**" if key in keys else value) for key, value in data.items()}
@@ -454,6 +482,7 @@ def install_homeassistant_stubs() -> None:
     helpers.event = event
     helpers.entity_registry = entity_registry
     components.diagnostics = diagnostics
+    components.conversation = conversation
 
     modules = {
         "homeassistant": root,
@@ -472,6 +501,8 @@ def install_homeassistant_stubs() -> None:
         "homeassistant.helpers.entity_registry": entity_registry,
         "homeassistant.components": components,
         "homeassistant.components.diagnostics": diagnostics,
+        "homeassistant.components.conversation": conversation,
+        "homeassistant.components.conversation.const": conversation_const,
     }
     for name, module in modules.items():
         sys.modules.setdefault(name, module)

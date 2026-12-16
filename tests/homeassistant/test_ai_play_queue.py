@@ -593,6 +593,86 @@ def test_coerce_play_args_rejects_non_mapping_dicts() -> None:
         assert "(a list is preferred)" in error  # D3
 
 
+def test_coerce_play_args_normalizes_logged_tagged_array() -> None:
+    # Exact logged payload: a tagged array whose items are tagged strings.
+    args, error = ai_tools_module.coerce_play_args(
+        {
+            "item_ids": {
+                "__type__": "array",
+                "items": [{"__type__": "string", "value": "acc5b147028a3c1102dc1eb842abf536"}],
+            }
+        }
+    )
+    assert error is None
+    assert args["item_ids"] == ["acc5b147028a3c1102dc1eb842abf536"]
+
+
+def test_coerce_play_args_normalizes_list_of_tagged_arrays() -> None:
+    # List of tagged arrays (also with duplicate + whitespace values):
+    # de-duplication and first-seen ordering apply as with plain lists.
+    args, error = ai_tools_module.coerce_play_args(
+        {
+            "item_ids": [
+                {
+                    "__type__": "array",
+                    "items": [{"__type__": "string", "value": "acc5b147028a3c1102dc1eb842abf536"}],
+                },
+                {
+                    "__type__": "array",
+                    "items": [
+                        {"__type__": "string", "value": "BC9D1FC3867983E147AFCD3355E26450 "},
+                        {"__type__": "string", "value": "acc5b147028a3c1102dc1eb842abf536"},
+                    ],
+                },
+            ]
+        }
+    )
+    assert error is None
+    assert args["item_ids"] == [
+        "acc5b147028a3c1102dc1eb842abf536",
+        "BC9D1FC3867983E147AFCD3355E26450",
+    ]
+
+
+def test_coerce_play_args_rejects_malformed_tagged_entry() -> None:
+    # D5/D6: a tagged entry with no usable value poisons the whole call —
+    # no partial extraction.
+    for tool_args in (
+        {"item_ids": {"__type__": "array", "items": [{"__type__": "string", "value": ""}]}},
+        {"item_ids": {"__type__": "array", "items": [{"__type__": "string", "value": "  "}]}},
+        {"item_ids": {"__type__": "array", "items": [{"__type__": "string"}]}},
+        {"item_ids": {"__type__": "array", "items": [{"__type__": "string", "value": 123}]}},
+        {"item_ids": {"__type__": "array", "items": [{"__type__": "array", "value": "x"}]}},
+        {"item_ids": {"__type__": "array", "items": [1]}},
+        {"item_ids": {"__type__": "array"}},
+    ):
+        args, error = ai_tools_module.coerce_play_args(tool_args)
+        assert args == {}, f"expected empty args for {tool_args!r}"
+        assert error is not None
+        assert "list of catalog ID strings" in error
+        assert "jma.discover" in error
+
+
+def test_coerce_play_args_rejects_mixed_tagged_and_plain() -> None:
+    # D5/D6: a mix of valid + unresolvable entries is all-or-nothing.
+    for tool_args in (
+        {
+            "item_ids": [
+                "acc5b147028a3c1102dc1eb842abf536",
+                {"__type__": "array", "items": [{"__type__": "string", "value": ""}]},
+            ]
+        },
+        {
+            "item_ids": [{"id": "a1"}, {"__type__": "array", "items": [{"__type__": "string"}]}]
+        },
+    ):
+        args, error = ai_tools_module.coerce_play_args(tool_args)
+        assert args == {}, f"expected empty args for {tool_args!r}"
+        assert error is not None
+        assert "list of catalog ID strings" in error
+        assert "jma.discover" in error
+
+
 def test_coerce_play_args_empty_item_ids_keeps_existing_errors() -> None:
     # Absent item_ids: the pre-existing "provide item_ids" error is kept.
     _args, error = ai_tools_module.coerce_play_args({})
@@ -839,6 +919,49 @@ def test_play_stale_id_valid_false_zero_queue_calls(tmp_path, monkeypatch) -> No
     assert result["stale_ids"] == ["rock-song-2"]
     assert result["missing_ids"] == []
     assert queue_client.calls == []
+    assert played == []
+
+
+def test_play_tagged_array_unknown_id_reaches_catalog_validation(
+    tmp_path, monkeypatch,
+) -> None:
+    # Normalized tagged arrays must still flow through catalog membership +
+    # stale-ID validation: an unknown ID yields valid=false + missing_ids
+    # with ZERO queue/orchestrator calls.
+    catalog_items, native_items = song_fixtures(2)
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=catalog_items,
+        queue_client=queue_client,
+        item_client=FakeItemClient(native_items),
+    )
+    spy_prepare(monkeypatch)
+    played = spy_play(monkeypatch)
+    tool = api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME]
+
+    result = call_play(
+        hass,
+        tool,
+        {
+            "item_ids": {
+                "__type__": "array",
+                "items": [
+                    {"__type__": "string", "value": "rock-song-1"},
+                    {"__type__": "string", "value": "ghost-999"},
+                ],
+            },
+            "requested_count": 2,
+        },
+    )
+
+    assert result["valid"] is False
+    assert result["play"] is False
+    assert result["missing_ids"] == ["ghost-999"]
+    assert result["actual"] == 0
+    assert result["shortfall"] == 2
+    assert queue_client.calls == []  # queue-service call count == 0
     assert played == []
 
 
