@@ -68,6 +68,7 @@ from custom_components.jellyfin_assist.search.catalog_loader import (  # noqa: E
 from custom_components.jellyfin_assist.voice import (  # noqa: E402
     INTENT_MEDIA_SELECT,
     INTENT_MUSIC_ALBUM_PLAY,
+    INTENT_MUSIC_SONG_ADD,
     INTENT_MUSIC_SONG_PLAY,
 )
 
@@ -94,6 +95,15 @@ SECOND_TAKEDOWN_ID = "576878f4e067737763dd282921cace41"
 # Native prompts/speech captured from the real stack at the baseline (T1).
 TAKEDOWN_PROMPT = (
     'I found 2 possible matches for "Takedown".\n'
+    "1. Takedown by Various Artists (2025)\n"
+    "2. Takedown by Various Artists (2025)\n"
+    "\n"
+    "Please select a number."
+)
+# The same ambiguous query spoken as an add request: the native
+# multiple_matches prompt with the add-flow heading (H3).
+ADD_TAKEDOWN_PROMPT = (
+    'I found 2 possible matches for "take down".\n'
     "1. Takedown by Various Artists (2025)\n"
     "2. Takedown by Various Artists (2025)\n"
     "\n"
@@ -294,6 +304,24 @@ def _song_play_intent(
     )
 
 
+def _song_add_intent(
+    hass: FakeHass,
+    query: str,
+    *,
+    agent_id: str | None = None,
+    context: Any = None,
+):
+    kwargs: dict[str, Any] = {}
+    if agent_id is not None:
+        kwargs["conversation_agent_id"] = agent_id
+    return Intent(
+        hass,
+        {"song_request": {"value": query}, "media_player": {"value": BEDROOM_TV}},
+        context=context if context is not None else object(),
+        **kwargs,
+    )
+
+
 # --- H1/H2: the disambiguation -> selection flow -----------------------------
 
 
@@ -342,6 +370,40 @@ def test_h2_number_two_plays_second_takedown(stack) -> None:
     ]
     assert runtime.pending_selection is None
     assert _speech(resp).startswith("Playing Takedown")
+
+
+@requires_snapshot
+def test_h3_ambiguous_add_then_selection_enqueues_only_selected(stack) -> None:
+    """H3: ambiguous song ADD + AI on -> the numbered-selection prompt is
+    preserved and pending holds both Takedowns with operation "add"; the
+    follow-up "number 2" selection enqueues ONLY the 2nd Takedown
+    (576878f4...) via queue add — zero playback started, pending consumed."""
+    hass, runtime, played = stack
+    resp = run(
+        JellyfinAssistIntentHandler(INTENT_MUSIC_SONG_ADD).async_handle(
+            _song_add_intent(hass, "take down")
+        )
+    )
+
+    assert _speech(resp) == ADD_TAKEDOWN_PROMPT
+    pending = runtime.pending_selection
+    assert [it.get("id") for it in pending["items"]] == TAKEDOWN_IDS
+    assert pending["operation"] == "add"
+    assert played == []
+    assert runtime.queue_client.calls == []
+
+    resp = run(
+        JellyfinAssistIntentHandler(INTENT_MEDIA_SELECT).async_handle(
+            Intent(hass, {"selection": {"value": 2}}, context=object())
+        )
+    )
+
+    assert [c[1]["id"] for c in runtime.queue_client.calls if c[0] == "add"] == [
+        SECOND_TAKEDOWN_ID
+    ]
+    assert played == []
+    assert runtime.pending_selection is None
+    assert _speech(resp).startswith("Added")
 
 
 # --- F1: not_found fall-through is untouched ---------------------------------
