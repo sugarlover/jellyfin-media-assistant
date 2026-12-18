@@ -362,6 +362,7 @@ intents:
           - "play number {selection}"
           - "select number {selection}"
           - "the {selection} one"
+          - "(select|choose|pick) {selection}"
 
   JellyfinAssistMediaPlayerSelect:
     data:
