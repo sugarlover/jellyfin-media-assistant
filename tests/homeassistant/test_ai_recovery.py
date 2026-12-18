@@ -3,15 +3,16 @@
 Scope (T1) is the hook's *gates*, not semantic selection:
 * D7 — only the four failed music play-start intents ever trigger; add/
   resume/playlist/media-select and every non-music intent never do.
-* D3 — only a failed music-play status (not_found / multiple_matches /
-  confirmation_required) with an *empty* ``playback_plan`` is recovered.
+* D3 — only a true failure (``not_found``) with an empty ``playback_plan``
+  is recovered; the disambiguation states (``multiple_matches`` /
+  ``confirmation_required``) keep the native prompt + pending selection.
 * D2 — the recursion guard refuses a recovery already in flight for the
   same context id, leaves a distinct id unaffected, and is cleared in
   ``finally`` (exactly-once, no leak).
 * AI-off byte-identical — disabled tools return the native speech verbatim
   and make zero AI calls.
-* ``confirmation_required`` recovery resolves to a definite spoken answer
-  (or a clean follow-up), never a stuck state.
+* Disambiguation states are never recovered — auto-play would hijack the
+  numbered-selection flow with arbitrary catalog audio.
 
 The discovery and play internals are covered by T3; here they are stubbed at
 the :mod:`ai_recovery` seam so the gate logic is tested in isolation.
@@ -287,7 +288,7 @@ def test_hook_stays_silent_when_playback_plan_is_non_empty(
     hass = _make_hass(
         tmp_path,
         ai_on=True,
-        result=_failed_result("multiple_matches", playback_plan=[{"Id": "x"}]),
+        result=_failed_result("not_found", playback_plan=[{"Id": "x"}]),
     )
     handler = JellyfinAssistIntentHandler(INTENT_MUSIC_ALBUM_PLAY)
     intent_obj = Intent(hass, _play_slots(INTENT_MUSIC_ALBUM_PLAY), context=object())
@@ -298,30 +299,47 @@ def test_hook_stays_silent_when_playback_plan_is_non_empty(
     assert calls == []
 
 
-def test_hook_recovers_every_failed_status_with_empty_plan(
+def test_hook_recovers_only_not_found_with_empty_plan(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """not_found / multiple_matches / confirmation_required all recover when
-    the plan is empty."""
-    for status in ("not_found", "multiple_matches", "confirmation_required"):
+    """Only not_found recovers when the plan is empty; the disambiguation
+    statuses keep the native prompt (they own the selection flow)."""
+    for status in ("multiple_matches", "confirmation_required"):
+        calls: list[Any] = []
         hass = _make_hass(tmp_path, ai_on=True, result=_failed_result(status))
 
-        def fake_discover(_manager: Any, *a: Any, **k: Any) -> dict[str, Any]:
-            return {"available": True, "items": [{"id": "t1", "name": "Track"}]}
-
-        async def fake_play(_hass: Any, _runtime: Any, _args: Any) -> dict[str, Any]:
-            return {"play": True}
-
         monkeypatch.setattr(
-            ai_recovery, "discover_payload_from_manager", fake_discover
+            ai_recovery, "discover_payload_from_manager", _tracking_stub(calls)
         )
-        monkeypatch.setattr(ai_recovery, "async_jma_play", fake_play)
+        monkeypatch.setattr(ai_recovery, "async_jma_play", _no_play)
 
         handler = JellyfinAssistIntentHandler(INTENT_MUSIC_ALBUM_PLAY)
         intent_obj = Intent(hass, _play_slots(INTENT_MUSIC_ALBUM_PLAY), context=object())
         response = run(handler.async_handle(intent_obj))
 
-        assert _speech(response) == "Playing Track."
+        # No recovery: the native speech is preserved and nothing was called.
+        assert _speech(response) == "No matching music album was found."
+        assert calls == []
+
+    calls = []
+    hass = _make_hass(tmp_path, ai_on=True, result=_failed_result("not_found"))
+
+    def fake_discover(_manager: Any, *a: Any, **k: Any) -> dict[str, Any]:
+        return {"available": True, "items": [{"id": "t1", "name": "Track"}]}
+
+    async def fake_play(_hass: Any, _runtime: Any, _args: Any) -> dict[str, Any]:
+        return {"play": True}
+
+    monkeypatch.setattr(
+        ai_recovery, "discover_payload_from_manager", fake_discover
+    )
+    monkeypatch.setattr(ai_recovery, "async_jma_play", fake_play)
+
+    handler = JellyfinAssistIntentHandler(INTENT_MUSIC_ALBUM_PLAY)
+    intent_obj = Intent(hass, _play_slots(INTENT_MUSIC_ALBUM_PLAY), context=object())
+    response = run(handler.async_handle(intent_obj))
+
+    assert _speech(response) == "Playing Track."
 
 
 # --- D2: recursion guard ------------------------------------------------------
@@ -491,66 +509,30 @@ def test_ai_off_still_silent_for_success(
     assert calls == []
 
 
-# --- confirmation_required: definite answer, never stuck ---------------------
+# --- confirmation_required: disambiguation state, never recovered ------------
 
-def test_confirmation_required_recovers_to_definite_answer(
+
+def test_confirmation_required_keeps_native_prompt_without_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """confirmation_required recovery resolves to a definite, spoken answer
-    (never a stuck state)."""
+    """confirmation_required is a disambiguation success state: the native
+    prompt and pending choice are preserved and the hook stays silent."""
+    calls: list[Any] = []
     hass = _make_hass(
         tmp_path, ai_on=True, result=_failed_result("confirmation_required")
     )
 
-    def fake_discover(_manager: Any, *a: Any, **k: Any) -> dict[str, Any]:
-        return {
-            "available": True,
-            "items": [
-                {"id": "a", "name": "Alpha"},
-                {"id": "b", "name": "Beta"},
-            ],
-        }
-
-    async def fake_play(_hass: Any, _runtime: Any, _args: Any) -> dict[str, Any]:
-        assert _args["item_ids"] == ["a", "b"]
-        assert _args["mode"] == "play"
-        return {"play": True}
-
-    monkeypatch.setattr(ai_recovery, "discover_payload_from_manager", fake_discover)
-    monkeypatch.setattr(ai_recovery, "async_jma_play", fake_play)
-
-    handler = JellyfinAssistIntentHandler(INTENT_MUSIC_GENRE_PLAY)
-    intent_obj = Intent(hass, _play_slots(INTENT_MUSIC_GENRE_PLAY), context=object())
-    response = run(handler.async_handle(intent_obj))
-
-    speech = _speech(response)
-    # Definite, human-readable, not a "please select a number" prompt.
-    assert "select a number" not in speech.lower()
-    assert "Alpha" in speech and "Beta" in speech
-
-
-def test_confirmation_required_resolves_to_clean_message_when_nothing_found(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """When recovery finds nothing, it still gives a definite answer, not a
-    stuck state."""
-    hass = _make_hass(
-        tmp_path, ai_on=True, result=_failed_result("confirmation_required")
+    monkeypatch.setattr(
+        ai_recovery, "discover_payload_from_manager", _tracking_stub(calls)
     )
-
-    def fake_discover(_manager: Any, *a: Any, **k: Any) -> dict[str, Any]:
-        return {"available": False, "items": []}
-
-    monkeypatch.setattr(ai_recovery, "discover_payload_from_manager", fake_discover)
     monkeypatch.setattr(ai_recovery, "async_jma_play", _no_play)
 
     handler = JellyfinAssistIntentHandler(INTENT_MUSIC_SONG_PLAY)
     intent_obj = Intent(hass, _play_slots(INTENT_MUSIC_SONG_PLAY), context=object())
     response = run(handler.async_handle(intent_obj))
 
-    speech = _speech(response)
-    assert "select a number" not in speech.lower()
-    assert "couldn't find" in speech.lower()
+    assert _speech(response) == "No matching music album was found."
+    assert calls == []
 
 
 # --- runtime / entry resolution guards --------------------------------------

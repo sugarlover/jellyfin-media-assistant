@@ -163,8 +163,10 @@ class JellyfinAssistIntentHandler(intent.IntentHandler):
             # terminates the turn).
             response.error_code = intent.IntentResponseErrorCode.NO_VALID_TARGETS
             # D4: the fall-through replaces recovery on not_found for the
-            # music play intents; recovery keeps multiple_matches and
-            # confirmation_required.
+            # music play intents; recovery owns not_found only (built-in
+            # agents). The disambiguation statuses (multiple_matches /
+            # confirmation_required) keep their native prompt: they are not
+            # fall-through targets and are not recovered either.
             return response
 
         replacement_speech = await _maybe_run_ai_recovery(

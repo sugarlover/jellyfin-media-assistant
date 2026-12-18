@@ -49,12 +49,11 @@ RECOVERY_PLAY_INTENTS: frozenset[str] = frozenset(
     }
 )
 
-# D3: the failed music-play statuses that, combined with an empty playback
-# plan, prove nothing was queued or started. A status alone does NOT prove
-# that, so the empty-plan check is required.
-RECOVERY_STATUSES: frozenset[str] = frozenset(
-    {"not_found", "multiple_matches", "confirmation_required"}
-)
+# D3: only a true failure (``not_found``) with an empty playback plan is
+# recovered. The disambiguation states (``multiple_matches`` /
+# ``confirmation_required``) are selection successes that already own the
+# native prompt + pending choices; auto-play recovery must never hijack them.
+RECOVERY_STATUSES: frozenset[str] = frozenset({"not_found"})
 
 
 def _context_id(context: Any) -> str:

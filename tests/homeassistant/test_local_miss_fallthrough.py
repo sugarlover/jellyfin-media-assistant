@@ -10,8 +10,9 @@ pipeline consult the configured agent.
 
 Local-only pipelines (``conversation_agent_id == HOME_ASSISTANT_AGENT``) and
 AI-off or faulty configuration keep the native response byte-identical with
-zero AI calls; the recovery hook keeps owning ``multiple_matches`` /
-``confirmation_required`` and is never double-handled with the fall-through.
+zero AI calls; recovery owns ``not_found`` only (built-in agents) and the
+disambiguation statuses keep their native prompt — never double-handled
+with the fall-through.
 """
 
 from __future__ import annotations
@@ -452,15 +453,16 @@ def test_case7_no_loaded_entry_preserves_response(
     assert calls == []
 
 
-# --- Case 8: recovery keeps selection statuses ------------------------------
+# --- Case 8: disambiguation statuses are never recovered ---------------------
 
 
 @pytest.mark.parametrize("status", ["multiple_matches", "confirmation_required"])
-def test_case8_recovery_unchanged_for_selection_statuses(
+def test_case8_disambiguation_statuses_never_recover(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str
 ) -> None:
-    """D4: multiple_matches/confirmation_required keep the recovery path —
-    the fall-through never fires for them, even with a configured agent."""
+    """D4: the disambiguation statuses keep the native response — the
+    fall-through never fires for them (status != not_found) and recovery is
+    silent (they are not in RECOVERY_STATUSES), even with AI on."""
     calls: list[Any] = []
     _record_recovery(monkeypatch, calls)
 
@@ -469,5 +471,5 @@ def test_case8_recovery_unchanged_for_selection_statuses(
     response = run(handler.async_handle(_intent(hass, INTENT_MUSIC_SONG_PLAY)))
 
     assert response.error_code is None
-    assert _speech(response) == RECOVERY_SPEECH
-    assert any(c[0] == "discover" for c in calls)
+    assert _speech(response) == MISS_SPEECH
+    assert calls == []
