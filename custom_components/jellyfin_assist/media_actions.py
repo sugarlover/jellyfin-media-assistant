@@ -113,6 +113,16 @@ async def async_play_item(
     # turn_on call cast CAST_SPLASH (the HA branded image), producing a
     # blue branded background around letterboxed videos.
 
+    # BR1/§2.4: episodes inside an active restart cycle always start at
+    # 0:00. Queue advancement plays the next item without an explicit
+    # ``start_position_ticks`` and ``async_prepare_playback_item`` refetches
+    # UserData, so without this marker a restarted episode would seek back
+    # to a stale Jellyfin position. An explicit ticks argument always wins.
+    if start_position_ticks is None:
+        restart_ids = getattr(runtime, "restart_cycle_episode_ids", frozenset())
+        if restart_ids and item_id in restart_ids:
+            start_position_ticks = 0
+
     try:
         playback = await async_play_on_chromecast(
             hass,

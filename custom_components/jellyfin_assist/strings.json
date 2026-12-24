@@ -541,6 +541,42 @@
         }
       }
     },
+    "resume_series": {
+      "name": "Resume series",
+      "description": "Resumes the Jellyfin Media Assist series that is incomplete. Removes completed episodes, queues the remaining episodes in series order, and starts the first remaining episode at its saved Jellyfin position.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Configuration",
+          "description": "Optional when exactly one Jellyfin Media Assistant configuration is loaded; otherwise choose the configuration to use."
+        },
+        "series_id": {
+          "name": "Series ID",
+          "description": "The Jellyfin series item ID to resume."
+        },
+        "media_player": {
+          "name": "Media player",
+          "description": "The media_player entity to start playback on."
+        }
+      }
+    },
+    "restart_series": {
+      "name": "Restart series",
+      "description": "Restarts the Jellyfin Media Assist series from the first episode at 0:00 and starts a fresh local tracking cycle.",
+      "fields": {
+        "config_entry_id": {
+          "name": "Configuration",
+          "description": "Optional when exactly one Jellyfin Media Assistant configuration is loaded; otherwise choose the configuration to use."
+        },
+        "series_id": {
+          "name": "Series ID",
+          "description": "The Jellyfin series item ID to restart."
+        },
+        "media_player": {
+          "name": "Media player",
+          "description": "The media_player entity to start playback on."
+        }
+      }
+    },
     "repair_voice_sentences": {
       "name": "Repair voice sentences",
       "description": "Installs or repairs the Jellyfin Media Assistant custom Assist sentence file. User-modified managed sentences are preserved unless overwrite is explicitly enabled.",

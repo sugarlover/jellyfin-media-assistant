@@ -254,6 +254,133 @@ async def _async_mark_album_completion(
         return
 
 
+def _episode_order(item: Any) -> tuple[float, ...] | None:
+    """Return the (season, episode) ordering key for an episode item.
+
+    Jellyfin episodes carry ``ParentIndexNumber`` (season) and
+    ``IndexNumber`` (episode); either missing or non-numeric yields None,
+    which degrades the pointer to unconditional replacement.
+    """
+    parts: list[float] = []
+    for key in ("ParentIndexNumber", "IndexNumber"):
+        value = item.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        parts.append(float(value))
+    return tuple(parts) or None
+
+
+async def _async_mark_episode_completion(
+    runtime: Any,
+    completed_item_id: str,
+) -> None:
+    """Mark a completed episode in the series tracking store (if applicable).
+
+    Mirror of ``_async_mark_album_completion`` for the TV/episode flow
+    (design 2026-12-23-jma-tv-movie-tracking §2.2). Only marks when the
+    completed item is an Episode whose Jellyfin ``SeriesId`` resolves; a
+    confirmed completion that is not a series episode is silently skipped.
+    The resume pointer advances here (confirmed completion, BR4) via
+    ``set_pointer`` max-advance; queueing and selection never call it.
+    Failures are best-effort and never raise into the advancement path.
+    """
+
+    store = getattr(runtime, "series_tracking_store", None)
+    client = runtime.client
+    user_id = runtime.user_id
+
+    if store is None or client is None or not user_id:
+        return
+
+    if not completed_item_id:
+        return
+
+    try:
+        item_response = await client.async_get_item(user_id, completed_item_id)
+    except Exception:
+        _LOGGER.debug(
+            "Series tracking: could not resolve item %s; skipping",
+            completed_item_id,
+            exc_info=True,
+        )
+        return
+
+    if item_response.get("Type", "") != "Episode":
+        return
+
+    series_id = item_response.get("SeriesId", "")
+    if not series_id:
+        return
+
+    try:
+        await store.mark_complete(user_id, series_id, completed_item_id)
+        await store.set_pointer(
+            user_id,
+            series_id,
+            completed_item_id,
+            order=_episode_order(item_response),
+        )
+    except Exception:
+        _LOGGER.debug(
+            "Series tracking: completion update failed for %s in series %s; skipping",
+            completed_item_id,
+            series_id,
+            exc_info=True,
+        )
+        return
+
+
+async def _async_advance_series_pointer(runtime: Any, item_id: str) -> None:
+    """Advance the series resume pointer on a genuine position write (§2.1b).
+
+    Called only from the successful position-write path of
+    ``_async_write_session_position`` (which already skips ≥95% writes), so
+    the pointer moves on real playback progress only — never from queueing
+    or selection (BR4). Resolves the item, gates on ``Episode`` +
+    ``SeriesId``, then max-advances via ``set_pointer``. Best-effort and
+    debug-swallowed; never raises into the advancement path.
+    """
+
+    store = getattr(runtime, "series_tracking_store", None)
+    client = runtime.client
+    user_id = runtime.user_id
+
+    if store is None or client is None or not user_id or not item_id:
+        return
+
+    try:
+        item_response = await client.async_get_item(user_id, item_id)
+    except Exception:
+        _LOGGER.debug(
+            "Series tracking: could not resolve item %s for pointer advance; skipping",
+            item_id,
+            exc_info=True,
+        )
+        return
+
+    if item_response.get("Type", "") != "Episode":
+        return
+
+    series_id = item_response.get("SeriesId", "")
+    if not series_id:
+        return
+
+    try:
+        await store.set_pointer(
+            user_id,
+            series_id,
+            item_id,
+            order=_episode_order(item_response),
+        )
+    except Exception:
+        _LOGGER.debug(
+            "Series tracking: pointer advance failed for %s in series %s; skipping",
+            item_id,
+            series_id,
+            exc_info=True,
+        )
+
+
 async def _async_mark_playlist_completion(
     runtime: Any,
     completed_item_id: str,
@@ -510,6 +637,10 @@ async def _async_write_session_position(
             "Progress saved: player=%s item=%s user=%s ticks=%s",
             player, item_id, runtime.user_id, ticks,
         )
+        # §2.1b / BR4: a successful position write (<95%) is genuine
+        # playback progress -- advance the series resume pointer
+        # best-effort. Queueing/selection never reaches this path.
+        await _async_advance_series_pointer(runtime, item_id)
 
 
 async def _async_finish_incomplete_session(
@@ -683,6 +814,11 @@ async def _async_process_completion(
 
     await _async_mark_album_completion(runtime, current_id)
     await _async_mark_playlist_completion(runtime, current_id)
+    # Stage 3 (design §2.2): episode completion marking + pointer advance
+    # (rule §2.1a). Gated on ``completion_confirmed`` upstream; the hook
+    # itself gates on item Type ``Episode`` + ``SeriesId`` and is
+    # best-effort, so music/native-queue paths are untouched.
+    await _async_mark_episode_completion(runtime, current_id)
 
     # Album completion check: the detector marks nothing and calls no
     # service; it only reports whether the album is complete (and, under

@@ -332,6 +332,22 @@ intents:
           - "(add|queue) [the] (show|series|TV show|television show) {show_request}"
 
 
+  JellyfinAssistShowResume:
+    data:
+      - sentences:
+          - "(resume|continue) [the] (show|series|TV show|television show) {show_request} (on|in) {media_player}"
+          - "(resume|continue) [the] (show|series|TV show|television show) {show_request}"
+          - "(pick|take) (back )?up [the] (show|series|TV show|television show) {show_request} (on|in) {media_player}"
+          - "(pick|take) (back )?up [the] (show|series|TV show|television show) {show_request}"
+
+
+  JellyfinAssistShowRestart:
+    data:
+      - sentences:
+          - "(restart|start over) [the] (show|series|TV show|television show) {show_request} (on|in) {media_player}"
+          - "(restart|start over) [the] (show|series|TV show|television show) {show_request}"
+
+
   JellyfinAssistMediaPlay:
     data:
       - sentences:

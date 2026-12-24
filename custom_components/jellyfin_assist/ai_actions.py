@@ -8,8 +8,9 @@ machinery:
 * ``jma.play`` (AC2/AC3/AC4/AC9/AC11): resolve the media player through the
   existing ``resolve_media_player`` service FIRST (D11), validate every
   proposed catalog ID in two stages (D7: CatalogIndex membership, then a
-  native re-query) BEFORE any queue mutation, then execute the playback
-  through the shared ``_async_execute_playback_plan`` tail. Shortfalls are
+  native re-query) BEFORE any queue mutation, expand Series/Season
+  containers into episode plans (D1), then execute the playback through
+  the shared ``_async_execute_playback_plan`` tail. Shortfalls are
   reported, never fabricated (D8).
 * ``jma.queue`` (AC5): status/shuffle/repeat/clear through the existing
   ``queue_control`` entry points after the same D11 resolution; a missing
@@ -38,9 +39,19 @@ from .const import (
     ATTR_MEDIA_PLAYER_NAME,
     DOMAIN,
     SERVICE_RESOLVE_MEDIA_PLAYER,
+    SERVICE_SEARCH_SEASON,
+    SERVICE_SEARCH_SERIES,
 )
 from .item_lookup import async_get_native_item
-from .orchestration import _async_execute_playback_plan, normalize_jellyfin_item
+from .orchestration import (
+    _action,
+    _async_execute_playback_plan,
+    _raw_items,
+    _series_episode_item,
+    async_restart_series,
+    async_resume_series,
+    normalize_jellyfin_item,
+)
 from .queue_control import (
     async_clear_queue,
     async_queue_status,
@@ -50,6 +61,10 @@ from .queue_control import (
 )
 from .runtime import JellyfinAssistRuntime
 from .search.genre_normalizer import normalize_genre_name
+from .series_selection import (
+    select_explicit_season_episodes,
+    select_generic_series_episodes,
+)
 
 __all__ = ["async_jma_play", "async_jma_queue"]
 
@@ -158,6 +173,123 @@ async def _requery_native(
         else:
             stale_ids.append(item_id)
     return natives, stale_ids
+
+
+async def _expand_container_natives(
+    hass: Any,
+    runtime: JellyfinAssistRuntime,
+    natives: Sequence[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Expand Series/Season containers into episode plans (D1, native mirror).
+
+    Leaf items pass through unchanged via ``normalize_jellyfin_item``. A
+    Series container is expanded with the native voice-path semantics
+    (``select_generic_series_episodes``: Season-1-first, 15-episode session
+    cap, specials excluded, no watched-state filtering); a Season container
+    is expanded strictly to its own season (``select_explicit_season_episodes``;
+    the season number is the native ``IndexNumber``, the parent series the
+    native ``SeriesId``).
+
+    Expansion is all-or-nothing like the D7 validation stages: the first
+    container that cannot be expanded fails the whole call, and the queue
+    is never touched.
+
+    Returns ``(playback_plan, None)`` on success, or ``([], failure)`` where
+    ``failure`` carries ``status`` and ``error`` for the payload builder.
+    """
+
+    plan: list[dict[str, Any]] = []
+    for native in natives:
+        item_type = _text(native.get("Type")).lower()
+        container_id = _text(native.get("Id"))
+        container_name = _text(native.get("Name"))
+        if item_type == "series":
+            try:
+                response = await _action(
+                    hass, runtime, SERVICE_SEARCH_SERIES, {"series_id": container_id}
+                )
+            except Exception:  # noqa: BLE001 - backend failures are data (D8).
+                response = {}
+            if int(response.get("status", 0) or 0) != 200:
+                return [], {
+                    "status": "series_lookup_failed",
+                    "error": (
+                        f"The episode list for {container_name or container_id} "
+                        "could not be retrieved from Jellyfin."
+                    ),
+                }
+            rows = select_generic_series_episodes(_raw_items(response))
+            if not rows:
+                return [], {
+                    "status": "series_empty",
+                    "error": (
+                        f"{container_name or container_id} has no playable "
+                        "episodes in Jellyfin."
+                    ),
+                }
+            plan.extend(
+                _series_episode_item(
+                    raw,
+                    series_name=container_name,
+                    series_id=container_id,
+                    default_season=1,
+                )
+                for raw in rows
+            )
+        elif item_type == "season":
+            series_id = _text(native.get("SeriesId"))
+            season = native.get("IndexNumber")
+            if (
+                not series_id
+                or isinstance(season, bool)
+                or not isinstance(season, int)
+                or season < 0
+            ):
+                return [], {
+                    "status": "season_expansion_failed",
+                    "error": (
+                        f"{container_name or container_id} does not expose its "
+                        "parent series or season number."
+                    ),
+                }
+            try:
+                response = await _action(
+                    hass,
+                    runtime,
+                    SERVICE_SEARCH_SEASON,
+                    {"series_id": series_id, "season": season},
+                )
+            except Exception:  # noqa: BLE001 - backend failures are data (D8).
+                response = {}
+            if int(response.get("status", 0) or 0) != 200:
+                return [], {
+                    "status": "season_lookup_failed",
+                    "error": (
+                        f"Season {season} of {container_name or container_id} "
+                        "could not be retrieved from Jellyfin."
+                    ),
+                }
+            rows = select_explicit_season_episodes(_raw_items(response), season)
+            if not rows:
+                return [], {
+                    "status": "season_not_found",
+                    "error": (
+                        f"Season {season} of {container_name or container_id} "
+                        "has no episodes in Jellyfin."
+                    ),
+                }
+            plan.extend(
+                _series_episode_item(
+                    raw,
+                    series_name=_text(native.get("SeriesName")) or container_name,
+                    series_id=series_id,
+                    default_season=season,
+                )
+                for raw in rows
+            )
+        else:
+            plan.append(normalize_jellyfin_item(native))
+    return plan, None
 
 
 async def _execute_plan(
@@ -274,7 +406,20 @@ async def _play_item_ids(
             error="No item IDs were provided.",
         )
 
-    playback_plan = [normalize_jellyfin_item(item) for item in natives]
+    playback_plan, expansion_failure = await _expand_container_natives(
+        hass, runtime, natives
+    )
+    if expansion_failure is not None:
+        return build_play_payload(
+            valid=False,
+            play=False,
+            status=expansion_failure["status"],
+            requested=requested,
+            actual=0,
+            media_player=media_player,
+            media_player_name=media_player_name,
+            error=expansion_failure["error"],
+        )
     return await _execute_plan(
         hass,
         runtime,
@@ -387,6 +532,115 @@ async def _play_similar_to_current(
     )
 
 
+async def _play_series_mode(
+    hass: Any,
+    runtime: JellyfinAssistRuntime,
+    args: Mapping[str, Any],
+    *,
+    media_player: str,
+    media_player_name: str,
+) -> dict[str, Any]:
+    """Dispatch ``jma.play`` mode=resume/restart for one Series item (§2.9).
+
+    The player is already resolved (D11/AC11). The single ID goes through
+    the same D7 membership/staleness validation as ``_play_item_ids``, but
+    container expansion is bypassed — the orchestration series flows own
+    the tracking and restart semantics. A retrieval failure is reported as
+    a failure status, never as ``series_complete`` (correction 7).
+    """
+    mode = _text(args.get("mode")).casefold() or "resume"
+    item_ids = list(args.get("item_ids") or [])
+    item_id = _text(item_ids[0]) if item_ids else ""
+
+    # D7 stage 1: CatalogIndex membership (all-or-nothing).
+    valid_ids, missing_ids = _catalog_membership(runtime, item_ids)
+    if missing_ids:
+        return build_play_payload(
+            valid=False,
+            play=False,
+            status="invalid_ids",
+            requested=1,
+            actual=0,
+            media_player=media_player,
+            media_player_name=media_player_name,
+            missing_ids=missing_ids,
+            error=f"Unknown catalog IDs: {', '.join(missing_ids)}.",
+        )
+
+    # D7 stage 2: native re-query. Stale IDs stop the call the same way.
+    natives, stale_ids = await _requery_native(runtime, valid_ids)
+    if stale_ids:
+        return build_play_payload(
+            valid=False,
+            play=False,
+            status="invalid_ids",
+            requested=1,
+            actual=0,
+            media_player=media_player,
+            media_player_name=media_player_name,
+            stale_ids=stale_ids,
+            error=f"Items no longer on the server: {', '.join(stale_ids)}.",
+        )
+
+    if not natives:
+        return build_play_payload(
+            valid=False,
+            play=False,
+            status="no_items",
+            requested=1,
+            actual=0,
+            media_player=media_player,
+            media_player_name=media_player_name,
+            error="No item ID was provided.",
+        )
+
+    native = natives[0]
+    if _text(native.get("Type")) != "Series":
+        return build_play_payload(
+            valid=False,
+            play=False,
+            status="invalid_args",
+            requested=1,
+            actual=0,
+            media_player=media_player,
+            media_player_name=media_player_name,
+            error=(
+                f"jma.play mode {mode} requires a Series item; "
+                f"{_text(native.get('Name')) or item_id} is not a series."
+            ),
+        )
+
+    if mode == "restart":
+        result = await async_restart_series(
+            hass, runtime, series_id=item_id, media_player=media_player
+        )
+    else:
+        result = await async_resume_series(
+            hass, runtime, series_id=item_id, media_player=media_player
+        )
+    if not isinstance(result, Mapping):
+        result = {}
+    success = bool(result.get("success", False))
+    status = _text(result.get("status")) or (
+        "playing" if success else "playback_failed"
+    )
+    message = _text(result.get("message"))
+    plan = result.get("playback_plan")
+    items = [dict(item) for item in plan] if isinstance(plan, list) else []
+    return build_play_payload(
+        valid=True,
+        play=success,
+        status=status,
+        requested=1,
+        actual=len(items),
+        message=message,
+        items=items,
+        media_player=media_player,
+        media_player_name=media_player_name,
+        error="" if success else (message or "Series playback could not be completed."),
+    )
+
+
 async def async_jma_play(
     hass: Any, runtime: JellyfinAssistRuntime, tool_args: Any
 ) -> dict[str, Any]:
@@ -432,6 +686,19 @@ async def async_jma_play(
 
     media_player = resolution["entity_id"]
     media_player_name = resolution["name"]
+
+    # Stage 3 (§2.9): resume/restart dispatch after player resolution and
+    # bypass generic container expansion; coerce_play_args already enforced
+    # exactly one item_id.
+    mode = _text(args.get("mode")).casefold() or "play"
+    if mode in {"resume", "restart"}:
+        return await _play_series_mode(
+            hass,
+            runtime,
+            args,
+            media_player=media_player,
+            media_player_name=media_player_name,
+        )
 
     if bool(args.get("similar_to_current", False)):
         return await _play_similar_to_current(

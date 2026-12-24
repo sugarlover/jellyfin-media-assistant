@@ -12,6 +12,7 @@ from .api import JellyfinApiClient, JellyfinConnectionInfo
 from .playlist_tracking_store import PlaylistTrackingStore
 from .queue_store import NativeQueueStore
 from .search import CatalogManager
+from .series_tracking_store import SeriesTrackingStore
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -37,6 +38,20 @@ class JellyfinAssistRuntime:
     queue_storage_key: str | None = None
     album_tracking_store: AlbumTrackingStore | None = None
     playlist_tracking_store: PlaylistTrackingStore | None = None
+    # Per-user, per-series episode-completion set + resume pointer (Stage 3,
+    # design 2026-12-23-jma-tv-movie-tracking). ``None`` until the store is
+    # wired at setup; hooks in advancement/orchestration no-op when absent.
+    series_tracking_store: SeriesTrackingStore | None = None
+
+    # Stage 3 (BR1/§2.4): episode IDs queued by the most recent
+    # ``restart_series`` cycle. While the restart queue is the active queue,
+    # ``async_play_item`` forces start-ticks 0 for these IDs (queue
+    # advancement plays them without an explicit ticks argument, and
+    # ``async_prepare_playback_item`` refetches UserData, so without this
+    # marker a restarted episode would seek back to a stale Jellyfin
+    # position). In-memory like ``queued_playlist_id``: an HA restart drops
+    # the marker; the restart queue itself survives in the native queue.
+    restart_cycle_episode_ids: frozenset[str] = frozenset()
     # Set by the play/resume playlist wiring (card 3) to the playlist id
     # whose tracks are currently loaded in the queue, so the completion hook
     # can mark a completed track against that playlist. ``None`` means no

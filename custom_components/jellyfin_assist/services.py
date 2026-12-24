@@ -77,6 +77,8 @@ from .const import (
     SERVICE_RESUME_MEDIA_REQUEST,
     SERVICE_RESUME_ALBUM,
     SERVICE_RESUME_PLAYLIST,
+    SERVICE_RESUME_SERIES,
+    SERVICE_RESTART_SERIES,
     SERVICE_SEARCH_EPISODE,
     SERVICE_SEARCH_EPISODE_TITLE,
     SERVICE_SEARCH_SERIES,
@@ -103,9 +105,11 @@ from .orchestration import (
     async_media_orchestrator,
     async_play_pending_media,
     async_play_playlist,
+    async_restart_series,
     async_resume_album,
     async_resume_pending_media_request,
     async_resume_playlist,
+    async_resume_series,
 )
 from .search import CatalogRefreshError, SUPPORTED_CATALOG_MEDIA_TYPES
 from .voice_sentences import async_provision_voice_sentences
@@ -190,6 +194,22 @@ RESUME_PLAYLIST_SCHEMA = vol.Schema(
     {
         vol.Optional(ATTR_CONFIG_ENTRY_ID): cv.string,
         vol.Required(ATTR_PLAYLIST_ID): cv.string,
+        vol.Required(ATTR_MEDIA_PLAYER): cv.string,
+    }
+)
+
+RESUME_SERIES_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_CONFIG_ENTRY_ID): cv.string,
+        vol.Required(ATTR_SERIES_ID): cv.string,
+        vol.Required(ATTR_MEDIA_PLAYER): cv.string,
+    }
+)
+
+RESTART_SERIES_SCHEMA = vol.Schema(
+    {
+        vol.Optional(ATTR_CONFIG_ENTRY_ID): cv.string,
+        vol.Required(ATTR_SERIES_ID): cv.string,
         vol.Required(ATTR_MEDIA_PLAYER): cv.string,
     }
 )
@@ -293,7 +313,7 @@ MEDIA_ORCHESTRATOR_SCHEMA = vol.Schema(
         vol.Required(ATTR_QUERY): cv.string,
         vol.Optional(ATTR_MEDIA_PLAYER): cv.string,
         vol.Optional(ATTR_MEDIA_PLAYER_NAME): cv.string,
-        vol.Optional(ATTR_OPERATION, default="play"): vol.In(("play", "add", "resume", "insert_next")),
+        vol.Optional(ATTR_OPERATION, default="play"): vol.In(("play", "add", "resume", "insert_next", "restart")),
         vol.Optional(ATTR_MEDIA_TYPE): cv.string,
         vol.Optional(ATTR_ARTIST): cv.string,
         vol.Optional(ATTR_YEAR): object,
@@ -1194,6 +1214,44 @@ async def async_handle_resume_playlist(
     )
 
 
+async def async_handle_resume_series(
+    hass: HomeAssistant,
+    call: ServiceCall,
+) -> ServiceResponse:
+    """Resume an incomplete series from its first unwatched episode."""
+
+    runtime = _resolve_runtime(hass, call)
+    series_id = _clean_text(call.data.get(ATTR_SERIES_ID))
+    if not series_id:
+        raise _validation_error("invalid_series_id", "Choose a Jellyfin series ID.")
+    return await async_resume_series(
+        hass,
+        runtime,
+        series_id=series_id,
+        media_player=_clean_text(call.data.get(ATTR_MEDIA_PLAYER)),
+        context=getattr(call, "context", None),
+    )
+
+
+async def async_handle_restart_series(
+    hass: HomeAssistant,
+    call: ServiceCall,
+) -> ServiceResponse:
+    """Restart a series from episode 1 at 0:00 (BR1: fresh tracking cycle)."""
+
+    runtime = _resolve_runtime(hass, call)
+    series_id = _clean_text(call.data.get(ATTR_SERIES_ID))
+    if not series_id:
+        raise _validation_error("invalid_series_id", "Choose a Jellyfin series ID.")
+    return await async_restart_series(
+        hass,
+        runtime,
+        series_id=series_id,
+        media_player=_clean_text(call.data.get(ATTR_MEDIA_PLAYER)),
+        context=getattr(call, "context", None),
+    )
+
+
 async def async_handle_repair_voice_sentences(
     hass: HomeAssistant,
     call: ServiceCall,
@@ -1270,6 +1328,8 @@ async def async_register_services(hass: HomeAssistant) -> None:
         (SERVICE_RESUME_ALBUM, RESUME_ALBUM_SCHEMA, async_handle_resume_album),
         (SERVICE_PLAY_PLAYLIST, PLAY_PLAYLIST_SCHEMA, async_handle_play_playlist),
         (SERVICE_RESUME_PLAYLIST, RESUME_PLAYLIST_SCHEMA, async_handle_resume_playlist),
+        (SERVICE_RESUME_SERIES, RESUME_SERIES_SCHEMA, async_handle_resume_series),
+        (SERVICE_RESTART_SERIES, RESTART_SERIES_SCHEMA, async_handle_restart_series),
         (SERVICE_QUEUE_COMMAND, QUEUE_COMMAND_SCHEMA, async_handle_queue_command),
     )
     for service_name, schema, handler in high_level_media_actions:

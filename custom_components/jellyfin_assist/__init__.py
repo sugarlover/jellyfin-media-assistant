@@ -284,6 +284,7 @@ async def async_setup_entry(hass: Any, entry: Any) -> bool:
     )
     from .album_tracking_store import AlbumTrackingStore, AlbumTrackingStoreError
     from .playlist_tracking_store import PlaylistTrackingStore, PlaylistTrackingStoreError
+    from .series_tracking_store import SeriesTrackingStore, SeriesTrackingStoreError
     from .queue_store import NativeQueueStore, QueueStoreError
     from .runtime import JellyfinAssistRuntime
 
@@ -360,6 +361,25 @@ async def async_setup_entry(hass: Any, entry: Any) -> bool:
             "Jellyfin Media Assistant playlist tracking storage could not be loaded"
         ) from err
 
+    series_storage_key = f"{DOMAIN}.series-tracking.{entry.entry_id}"
+    series_backend = Store[dict[str, Any]](
+        hass,
+        1,
+        series_storage_key,
+        private=True,
+        atomic_writes=True,
+    )
+    series_tracking_store = SeriesTrackingStore(
+        series_backend,
+        storage_key=series_storage_key,
+    )
+    try:
+        await series_tracking_store.async_load()
+    except SeriesTrackingStoreError as err:
+        raise ConfigEntryNotReady(
+            "Jellyfin Media Assistant series tracking storage could not be loaded"
+        ) from err
+
     async def snapshot_loader() -> Any:
         return await load_catalog_snapshot(
             catalog_client.fetch_catalog_page,
@@ -418,6 +438,7 @@ async def async_setup_entry(hass: Any, entry: Any) -> bool:
         queue_storage_key=queue_storage_key,
         album_tracking_store=album_tracking_store,
         playlist_tracking_store=playlist_tracking_store,
+        series_tracking_store=series_tracking_store,
     )
     entry.runtime_data.async_bind_entry(entry, hass)
 

@@ -336,9 +336,16 @@ class FakeQueueClient:
 class FakeItemClient:
     """JellyfinApiClient stand-in for ``async_get_item`` (D7 stage 2)."""
 
-    def __init__(self, items: dict[str, dict[str, Any]]):
+    def __init__(
+        self,
+        items: dict[str, dict[str, Any]],
+        *,
+        search_items: list[dict[str, Any]] | None = None,
+    ):
         self.items = {item_id: dict(item) for item_id, item in items.items()}
+        self.search_items = [dict(item) for item in (search_items or [])]
         self.calls: list[tuple[str, str]] = []
+        self.search_calls: list[dict[str, Any]] = []
 
     async def async_get_item(self, user_id: str, item_id: str, **kwargs: Any) -> dict[str, Any]:
         self.calls.append((user_id, item_id))
@@ -346,6 +353,10 @@ class FakeItemClient:
         if item is None:
             raise ValueError(f"Item {item_id} not found")
         return dict(item)
+
+    async def async_get_items(self, user_id: str, **kwargs: Any) -> dict[str, Any]:
+        self.search_calls.append(dict(kwargs))
+        return {"Items": [dict(item) for item in self.search_items]}
 
 
 def spy_prepare(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -1473,3 +1484,235 @@ def ai_tools_module_actions() -> Any:
     from custom_components.jellyfin_assist import ai_actions
 
     return ai_actions
+
+
+# ---------------------------------------------------------------------------
+# Series/Season container expansion (Stage 1 fix: containers queue episode
+# plans through the native voice-path semantics, D1)
+# ---------------------------------------------------------------------------
+
+
+def _series_native(
+    series_id: str = "series-1", name: str = "Supernatural"
+) -> dict[str, Any]:
+    return {"Id": series_id, "Name": name, "Type": "Series"}
+
+
+def _season_native(
+    season_id: str = "season-7",
+    *,
+    series_id: str = "series-1",
+    series_name: str = "Supernatural",
+    season: int = 2,
+) -> dict[str, Any]:
+    return {
+        "Id": season_id,
+        "Name": f"Season {season}",
+        "Type": "Season",
+        "SeriesId": series_id,
+        "SeriesName": series_name,
+        "IndexNumber": season,
+    }
+
+
+def _episode_native(
+    episode_id: str,
+    season: int,
+    episode: int,
+    *,
+    series_id: str = "series-1",
+) -> dict[str, Any]:
+    return {
+        "Id": episode_id,
+        "Name": f"S{season:02d}E{episode:02d}",
+        "Type": "Episode",
+        "SeriesId": series_id,
+        "SeriesName": "Supernatural",
+        "ParentIndexNumber": season,
+        "IndexNumber": episode,
+    }
+
+
+def _queued_item_ids(client: Any) -> list[str]:
+    return [
+        call[1]["item"]["id"]
+        for call in client.calls
+        if call[0] == "add"
+    ]
+
+
+def _service_calls(hass: Any, service: str) -> list[dict[str, Any]]:
+    return [call for call in hass.services.calls if call["service"] == service]
+
+
+def test_play_tool_expands_series_container_into_episode_plan(
+    tmp_path, monkeypatch
+) -> None:
+    episodes = [
+        _episode_native("ep-1-1", 1, 1),
+        _episode_native("ep-1-2", 1, 2),
+        _episode_native("ep-2-1", 2, 1),
+    ]
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=({"Id": "series-1", "Name": "Supernatural", "Type": "Series"},),
+        queue_client=queue_client,
+        item_client=FakeItemClient(
+            {"series-1": _series_native()}, search_items=episodes
+        ),
+    )
+    spy_prepare(monkeypatch)
+    played = spy_play(monkeypatch)
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["series-1"]},
+    )
+
+    assert payload["valid"] is True
+    assert payload["actual"] == 3
+    # The container itself is never queued; its expanded episode plan is.
+    assert _queued_item_ids(queue_client) == ["ep-1-1", "ep-1-2", "ep-2-1"]
+    assert [item["id"] for item in payload["items"]] == [
+        "ep-1-1",
+        "ep-1-2",
+        "ep-2-1",
+    ]
+    assert played[0]["id"] == "ep-1-1"
+    search_calls = _service_calls(hass, "search_series")
+    assert search_calls
+    assert search_calls[0]["data"]["series_id"] == "series-1"
+
+
+def test_play_tool_expands_season_container_scoped_to_its_season(
+    tmp_path, monkeypatch
+) -> None:
+    episodes = [
+        _episode_native("ep-1-1", 1, 1),
+        _episode_native("ep-2-1", 2, 1),
+        _episode_native("ep-2-2", 2, 2),
+    ]
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=({"Id": "season-7", "Name": "Season 2", "Type": "Season"},),
+        queue_client=queue_client,
+        item_client=FakeItemClient(
+            {"season-7": _season_native()}, search_items=episodes
+        ),
+    )
+    spy_prepare(monkeypatch)
+    spy_play(monkeypatch)
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["season-7"]},
+    )
+
+    assert payload["valid"] is True
+    assert payload["actual"] == 2
+    assert _queued_item_ids(queue_client) == ["ep-2-1", "ep-2-2"]
+    season_calls = _service_calls(hass, "search_season")
+    assert season_calls
+    assert season_calls[0]["data"]["series_id"] == "series-1"
+    assert season_calls[0]["data"]["season"] == 2
+
+
+def test_play_tool_reports_series_without_playable_episodes(
+    tmp_path, monkeypatch
+) -> None:
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=({"Id": "series-1", "Name": "Supernatural", "Type": "Series"},),
+        queue_client=queue_client,
+        item_client=FakeItemClient({"series-1": _series_native()}, search_items=[]),
+    )
+    spy_prepare(monkeypatch)
+    played = spy_play(monkeypatch)
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["series-1"]},
+    )
+
+    assert payload["valid"] is False
+    assert payload["status"] == "series_empty"
+    assert queue_client.calls == []
+    assert played == []
+
+
+def test_play_tool_reports_series_lookup_failure_without_queue_calls(
+    tmp_path, monkeypatch
+) -> None:
+    class FailingItemClient(FakeItemClient):
+        async def async_get_items(self, user_id: str, **kwargs: Any) -> dict[str, Any]:
+            raise ValueError("Jellyfin unreachable")
+
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=({"Id": "series-1", "Name": "Supernatural", "Type": "Series"},),
+        queue_client=queue_client,
+        item_client=FailingItemClient({"series-1": _series_native()}),
+    )
+    spy_prepare(monkeypatch)
+    played = spy_play(monkeypatch)
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["series-1"]},
+    )
+
+    assert payload["valid"] is False
+    assert payload["status"] == "series_lookup_failed"
+    assert queue_client.calls == []
+    assert played == []
+
+
+def test_play_tool_mixed_leaf_and_container_preserves_input_order(
+    tmp_path, monkeypatch
+) -> None:
+    episodes = [
+        _episode_native("ep-1-1", 1, 1),
+        _episode_native("ep-1-2", 1, 2),
+    ]
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=(
+            {"Id": "movie-1", "Name": "Movie", "Type": "Movie"},
+            {"Id": "series-1", "Name": "Supernatural", "Type": "Series"},
+        ),
+        queue_client=queue_client,
+        item_client=FakeItemClient(
+            {
+                "movie-1": {"Id": "movie-1", "Name": "Movie", "Type": "Movie"},
+                "series-1": _series_native(),
+            },
+            search_items=episodes,
+        ),
+    )
+    spy_prepare(monkeypatch)
+    played = spy_play(monkeypatch)
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["series-1", "movie-1"]},
+    )
+
+    assert payload["valid"] is True
+    assert payload["actual"] == 3
+    assert _queued_item_ids(queue_client) == ["ep-1-1", "ep-1-2", "movie-1"]
+    assert played[0]["id"] == "ep-1-1"

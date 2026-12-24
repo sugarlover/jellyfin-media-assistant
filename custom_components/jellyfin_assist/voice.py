@@ -47,6 +47,8 @@ INTENT_EPISODE_TITLE_PLAY: Final = "JellyfinAssistEpisodeTitlePlay"
 INTENT_EPISODE_TITLE_ADD: Final = "JellyfinAssistEpisodeTitleAdd"
 INTENT_SHOW_PLAY: Final = "JellyfinAssistShowPlay"
 INTENT_SHOW_ADD: Final = "JellyfinAssistShowAdd"
+INTENT_SHOW_RESUME: Final = "JellyfinAssistShowResume"
+INTENT_SHOW_RESTART: Final = "JellyfinAssistShowRestart"
 INTENT_MEDIA_PLAY: Final = "JellyfinAssistMediaPlay"
 INTENT_MEDIA_SELECT: Final = "JellyfinAssistMediaSelect"
 INTENT_MEDIA_PLAYER_SELECT: Final = "JellyfinAssistMediaPlayerSelect"
@@ -82,6 +84,8 @@ NATIVE_INTENT_TYPES: Final = (
     INTENT_EPISODE_TITLE_ADD,
     INTENT_SHOW_PLAY,
     INTENT_SHOW_ADD,
+    INTENT_SHOW_RESUME,
+    INTENT_SHOW_RESTART,
     INTENT_MEDIA_PLAY,
     INTENT_MEDIA_SELECT,
     INTENT_MEDIA_PLAYER_SELECT,
@@ -118,6 +122,8 @@ INTENT_DESCRIPTIONS: Final[dict[str, str]] = {
     INTENT_EPISODE_TITLE_ADD: "Add a Jellyfin TV episode by episode title to the queue.",
     INTENT_SHOW_PLAY: "Play a Jellyfin show, season, or episode.",
     INTENT_SHOW_ADD: "Add a Jellyfin show, season, or episode to the queue.",
+    INTENT_SHOW_RESUME: "Resume an incomplete Jellyfin show from its first unwatched episode.",
+    INTENT_SHOW_RESTART: "Restart a Jellyfin show from the beginning.",
     INTENT_MEDIA_PLAY: "Play a Jellyfin media request.",
     INTENT_MEDIA_SELECT: "Select a numbered pending Jellyfin media result.",
     INTENT_MEDIA_PLAYER_SELECT: "Resume a pending Jellyfin request with a spoken media player.",
@@ -157,6 +163,8 @@ _MEDIA_REQUESTS: Final[dict[str, tuple[str, str | None, str]]] = {
     INTENT_EPISODE_TITLE_ADD: ("episode_request", "Episode", "add"),
     INTENT_SHOW_PLAY: ("show_request", "Series", "play"),
     INTENT_SHOW_ADD: ("show_request", "Series", "add"),
+    INTENT_SHOW_RESUME: ("show_request", "Series", "resume"),
+    INTENT_SHOW_RESTART: ("show_request", "Series", "restart"),
     INTENT_MEDIA_PLAY: ("media", None, "play"),
     INTENT_MEDIA_ADD: ("media", None, "add"),
 }

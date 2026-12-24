@@ -64,10 +64,10 @@ def test_pending_selection_play_starts_fresh_queue_add_appends_only() -> None:
     source = inspect.getsource(orchestration._async_execute_playback_plan)
 
     # The spoken operation is carried from the pending store and
-    # play/add/resume/insert_next are honored (anything else falls back to play).
+    # play/add/resume/insert_next/restart are honored (anything else falls back to play).
     pending_source = inspect.getsource(orchestration.async_play_pending_media)
     assert 'pending.get("operation")' in pending_source
-    assert 'pending_operation not in {"play", "add", "resume", "insert_next"}' in pending_source
+    assert 'pending_operation not in {"play", "add", "resume", "insert_next", "restart"}' in pending_source
 
     # A *play* confirmation clears the queue (fresh start) before adding and
     # playing the selected item.

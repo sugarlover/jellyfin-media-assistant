@@ -85,7 +85,7 @@ def test_b1_registered_schema_still_rejects_invalid_operations(tmp_path: Path) -
     schema = registered["schema"]
 
     # The schema's internal dict maps the operation key to a vol.In marker:
-    # ("in", ("play", "add", "resume", "insert_next")).
+    # ("in", ("play", "add", "resume", "insert_next", "restart")).
     # Walk the schema to find the operation constraint.
     inner = schema.schema
     for key, value in inner.items():
@@ -103,8 +103,8 @@ def test_b1_registered_schema_still_rejects_invalid_operations(tmp_path: Path) -
 
     label, allowed = constraint
     assert label == "in"
-    # The allowed set must be exactly the four valid operations.
-    assert set(allowed) == {"play", "add", "resume", "insert_next"}
+    # The allowed set must be exactly the five valid operations.
+    assert set(allowed) == {"play", "add", "resume", "insert_next", "restart"}
     # "bogus_operation" must NOT be in the allowed set.
     assert "bogus_operation" not in allowed
 

@@ -1532,6 +1532,12 @@ async def _async_execute_playback_plan(
             insert_results=insert_results,
         )
 
+    if operation == "play":
+        # Stage 3 (BR1): a fresh play rebuild replaces the active queue, so a
+        # prior restart-cycle forcing marker no longer applies. Add /
+        # insert_next deliberately keep the marker (the cycle continues).
+        runtime.restart_cycle_episode_ids = frozenset()
+
     session = await async_prepare_play_session(hass, runtime, media_player=media_player)
     if not session.get("success", False):
         message = f"I resolved the media request, but I could not reset the repeat settings for {media_player_name}."
@@ -1912,6 +1918,94 @@ async def async_media_orchestrator(
         )
     # --- end MusicGenre branch -----------------------------------------------------
 
+    # --- Series resume/restart branch (Stage 3, BR2) -------------------------------
+    # "resume the show X" / "restart the show X" resolve through the same
+    # series pipeline and delegate to async_resume_series / async_restart_series.
+    # Keyed on media_type == "Series", which only the two dedicated show
+    # intents set; unqualified "play X" is unaffected. Multi-match pending
+    # selections carry operation + intent="Series" so the container arm
+    # re-dispatch preserves the original operation (BR2 — never plain play).
+    if resolved_media_type == "Series" and requested_operation in {"resume", "restart"}:
+        series_resolution = await async_resolve_media_intent(
+            hass,
+            runtime,
+            query=resolved_query,
+            media_type="Series",
+            artist=resolved_artist,
+            year=resolved_year,
+            series=resolved_series,
+            season=resolved_season,
+            episode=resolved_episode,
+            context=context,
+        )
+        if not series_resolution.get("success", False):
+            if series_resolution.get("status") == "multiple_matches":
+                pending_items = [
+                    {
+                        "id": item.get("id"),
+                        "name": item.get("name"),
+                        "type": "Series",
+                        "year": item.get("year"),
+                        "artist_name": item.get("artist_name"),
+                        "album": item.get("album"),
+                        "album_artist": item.get("album_artist"),
+                    }
+                    for item in series_resolution.get("items", [])
+                ]
+                runtime.pending_selection = {
+                    "items": pending_items,
+                    "media_player": resolved_player,
+                    "operation": requested_operation,
+                    "query": series_resolution.get("query", resolved_query),
+                    "intent": "Series",
+                }
+                lines = [
+                    f'I found {len(pending_items)} possible matches for "{series_resolution.get("query", resolved_query)}".',
+                    *[f"{n}. {item['name']}" for n, item in enumerate(pending_items, start=1)],
+                    "Please select a number.",
+                ]
+                pending_response = _base_result(
+                    success=True,
+                    status="pending_selection",
+                    operation=requested_operation,
+                    intent="Series",
+                    query=runtime.pending_selection["query"],
+                    message="\n".join(lines),
+                    items=pending_items,
+                    media_player=resolved_player,
+                )
+                return pending_response
+            series_resolution.setdefault("operation", requested_operation)
+            series_resolution.setdefault("media_player", resolved_player)
+            return series_resolution
+        resolved_series_id = _text(series_resolution.get("jellyfin_id"))
+        if not resolved_series_id:
+            return _base_result(
+                success=False,
+                status="series_not_found",
+                operation=requested_operation,
+                intent="Series",
+                query=resolved_query,
+                message=f'I could not find the series "{resolved_query}" in Jellyfin.',
+                media_player=resolved_player,
+            )
+        if requested_operation == "restart":
+            return await async_restart_series(
+                hass,
+                runtime,
+                series_id=resolved_series_id,
+                media_player=resolved_player,
+                context=context,
+            )
+        return await async_resume_series(
+            hass,
+            runtime,
+            series_id=resolved_series_id,
+            media_player=resolved_player,
+            context=context,
+        )
+    # --- end Series resume/restart branch -------------------------------------------
+
     # "Resume" re-uses the existing album search/resolution pipeline (D4/D6):
     # resolve the requested album to a Jellyfin id, then delegate to the
     # resume_album path, which builds the filtered (uncompleted) queue and
@@ -2137,7 +2231,7 @@ async def async_play_pending_media(
     pending_items = [dict(item) for item in pending_items_raw if isinstance(item, Mapping)] if isinstance(pending_items_raw, list) else []
     pending_player = _text(pending.get("media_player")) if isinstance(pending, Mapping) else ""
     pending_operation = _text(pending.get("operation")).lower() if isinstance(pending, Mapping) else "play"
-    if pending_operation not in {"play", "add", "resume", "insert_next"}:
+    if pending_operation not in {"play", "add", "resume", "insert_next", "restart"}:
         pending_operation = "play"
 
     # Not a playlist play/resume: clear the origin so the completion hook
@@ -2803,6 +2897,547 @@ async def async_resume_album(
         queue_response=last_queue_response,
         playback_response=playback,
     )
+
+
+def _episode_order_from_raw(raw: Mapping[str, Any]) -> tuple[float, ...] | None:
+    """Chronological (season, episode) ordering key for one raw episode.
+
+    Mirrors ``advancement._episode_order``: either number missing or
+    non-numeric yields ``None``, which degrades pointer comparisons to
+    unconditional replacement.
+    """
+    parts: list[float] = []
+    for key in ("ParentIndexNumber", "IndexNumber"):
+        value = raw.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        parts.append(float(value))
+    return tuple(parts) or None
+
+
+def _series_resume_target(
+    plan: Sequence[Mapping[str, Any]],
+    completed_ids: frozenset[str],
+    pointer_episode_id: str | None,
+) -> tuple[int | None, str]:
+    """Pure resume-target selection (§2.3).
+
+    ``plan`` is the full chronologically ordered episode plan. Returns
+    ``(target_index, status)``: ``("target")`` with the index of the episode
+    to resume from, ``series_complete`` when every episode is completed, or
+    ``series_progress_at_end`` when the pointer sits at/past the last
+    remaining episode (stale pointer or removed episodes). Queueing and
+    selection never move the pointer (BR4); only the advancement hooks do.
+    """
+    ids = [_text(item.get("id")) or "" for item in plan]
+    if not ids:
+        return None, "series_complete"
+    if pointer_episode_id and pointer_episode_id in ids:
+        pointer_index = ids.index(pointer_episode_id)
+        if ids[pointer_index] not in completed_ids:
+            return pointer_index, "target"
+        for index in range(pointer_index + 1, len(ids)):
+            if ids[index] not in completed_ids:
+                return index, "target"
+    else:
+        # No pointer, or the pointer episode was removed: fall back to the
+        # first uncompleted episode (consistent-state path is pointer None
+        # with an empty completed set, i.e. episode 1).
+        for index, episode_id in enumerate(ids):
+            if episode_id not in completed_ids:
+                return index, "target"
+    if all(episode_id in completed_ids for episode_id in ids):
+        return None, "series_complete"
+    return None, "series_progress_at_end"
+
+
+async def _async_fetch_series_episodes(
+    hass: Any,
+    runtime: JellyfinAssistRuntime,
+    series_id: str,
+    *,
+    context: Any = None,
+) -> tuple[list[Mapping[str, Any]], str | None]:
+    """Fetch the full ordered episode list for one series (§2.2).
+
+    Returns ``(items, failure_status)``. ``failure_status`` is ``None`` on
+    success; otherwise ``series_lookup_failed`` (query error or non-200) or
+    ``series_list_unavailable`` — the returned items disagree with the API
+    total. Amendment 7: a retrieval failure is never reported as success and
+    never truncated into a partial plan.
+    """
+    try:
+        response = await _action(
+            hass,
+            runtime,
+            SERVICE_SEARCH_SERIES,
+            {"series_id": series_id},
+            context=context,
+        )
+    except Exception:
+        _LOGGER.debug(
+            "Series tracking: episode query failed for %s", series_id, exc_info=True
+        )
+        return [], "series_lookup_failed"
+    if int(response.get("status", 0) or 0) != 200:
+        return [], "series_lookup_failed"
+    content = response.get("content")
+    if not isinstance(content, Mapping):
+        return [], "series_lookup_failed"
+    items = content.get("Items")
+    if not isinstance(items, list):
+        return [], "series_lookup_failed"
+    raw_items = [item for item in items if isinstance(item, Mapping)]
+    total = content.get("TotalRecordCount")
+    if isinstance(total, (int, float)) and not isinstance(total, bool):
+        if int(total) != len(raw_items):
+            _LOGGER.debug(
+                "Series tracking: episode list for %s is incomplete (%s of %s)",
+                series_id,
+                len(raw_items),
+                int(total),
+            )
+            return [], "series_list_unavailable"
+    return raw_items, None
+
+
+async def _async_seed_series_record(
+    runtime: JellyfinAssistRuntime,
+    series_id: str,
+    raw_items: Sequence[Mapping[str, Any]],
+) -> None:
+    """One-time UserData bootstrap per user/series (BR3/§2.5).
+
+    Seeded completed = ``UserData.Played``; seeded pointer = the
+    chronologically furthest episode with ``Played`` or
+    ``PlaybackPositionTicks > 0``. Skipped when a record already exists —
+    including the initialized-but-empty record a restart writes (BR1), which
+    must never be re-seeded from prior Jellyfin history. Best-effort: an
+    unseeded series simply resumes from episode 1 until the advancement
+    hooks record progress. Out-of-JMA playback is NOT continuously
+    synchronized (documented limitation, BR3).
+    """
+    store = runtime.series_tracking_store
+    user_id = runtime.user_id
+    if store is None or not user_id:
+        return
+    try:
+        if store.has_record(user_id, series_id):
+            return
+    except Exception:
+        _LOGGER.debug(
+            "Series tracking: record check failed for %s; skipping seed",
+            series_id,
+            exc_info=True,
+        )
+        return
+    completed: list[str] = []
+    pointer_episode_id: str | None = None
+    pointer_order: tuple[float, ...] | None = None
+    for raw in raw_items:
+        episode_id = _text(raw.get("Id"))
+        if not episode_id:
+            continue
+        user_data = raw.get("UserData")
+        user_data = user_data if isinstance(user_data, Mapping) else {}
+        played = bool(user_data.get("Played"))
+        ticks = user_data.get("PlaybackPositionTicks")
+        has_progress = played or (
+            isinstance(ticks, (int, float))
+            and not isinstance(ticks, bool)
+            and ticks > 0
+        )
+        if played:
+            completed.append(episode_id)
+        if has_progress:
+            order = _episode_order_from_raw(raw)
+            if order is not None and (pointer_order is None or order > pointer_order):
+                pointer_episode_id, pointer_order = episode_id, order
+            elif order is None and pointer_order is None:
+                # Unorderable episodes: the API order is chronological, so
+                # keep the last-seen as the pointer.
+                pointer_episode_id = episode_id
+    try:
+        await store.seed_record(
+            user_id,
+            series_id,
+            completed_episode_ids=completed,
+            pointer_episode_id=pointer_episode_id,
+            pointer_order=pointer_order,
+        )
+    except Exception:
+        _LOGGER.debug(
+            "Series tracking: seed write failed for %s; continuing",
+            series_id,
+            exc_info=True,
+        )
+
+
+async def _async_execute_series_plan(
+    hass: Any,
+    runtime: JellyfinAssistRuntime,
+    plan: list[dict[str, Any]],
+    *,
+    series_id: str,
+    media_player: str,
+    operation: str,
+    start_position_ticks: int | None,
+    verb: str,
+    context: Any = None,
+) -> dict[str, Any]:
+    """Shared queue/play tail for the series resume/restart flows.
+
+    Mirrors the album resume tail (D3): prepare session, clear queue, add
+    every remaining episode, play the first. ``start_position_ticks`` is
+    ``None`` for resume (the saved Jellyfin position plays through) and ``0``
+    for restart (BR1: a restarted cycle starts at 0:00).
+    """
+    session = await async_prepare_play_session(
+        hass, runtime, media_player=media_player
+    )
+    if not session.get("success", False):
+        return _base_result(
+            success=False,
+            status="repeat_reset_failed",
+            operation=operation,
+            intent="Series",
+            query=None,
+            message=(
+                f"I could not reset the repeat settings for "
+                f"{_state_friendly_name(hass, media_player)}."
+            ),
+            jellyfin_id=series_id,
+            media_player=media_player,
+            repeat_reset_response=session,
+        )
+
+    clear_response = await _action(
+        hass,
+        runtime,
+        SERVICE_QUEUE_CLEAR,
+        {"media_player": media_player},
+        context=context,
+    )
+    if int(clear_response.get("status", 0) or 0) != 200:
+        return _base_result(
+            success=False,
+            status="queue_clear_failed",
+            operation=operation,
+            intent="Series",
+            query=None,
+            message="I could not clear the media queue.",
+            jellyfin_id=series_id,
+            media_player=media_player,
+            queue_response=clear_response,
+        )
+
+    last_queue_response: dict[str, Any] = clear_response
+    for item in plan:
+        queue_response = await _action(
+            hass,
+            runtime,
+            SERVICE_QUEUE_ADD,
+            {
+                "media_player": media_player,
+                "id": _text(item.get("id")),
+                "name": _text(item.get("name")),
+                "type": _text(item.get("type")),
+                "artist": "",
+                "album": "",
+                "series": _text(item.get("series_name")) or "",
+                "season": item.get("season") if item.get("season") is not None else "",
+                "episode": (
+                    item.get("episode") if item.get("episode") is not None else ""
+                ),
+            },
+            context=context,
+        )
+        last_queue_response = queue_response
+        if int(queue_response.get("status", 0) or 0) != 200:
+            return _base_result(
+                success=False,
+                status="queue_add_failed",
+                operation=operation,
+                intent="Series",
+                query=None,
+                message=(
+                    f"I could not add {_text(item.get('name')) or 'an episode'} "
+                    f"to the media queue."
+                ),
+                jellyfin_id=item.get("id"),
+                item=item,
+                media_player=media_player,
+                queue_response=queue_response,
+            )
+
+    first_item = plan[0]
+    playback = await async_play_item(
+        hass,
+        runtime,
+        item=first_item,
+        media_player=media_player,
+        start_position_ticks=start_position_ticks,
+    )
+    success = bool(playback.get("success", False))
+    description = _clean_message(_pending_direct_description(first_item))
+    message = (
+        f"{verb}: playing {description} on {_state_friendly_name(hass, media_player)}."
+        if success
+        else (
+            f"Queued {len(plan)} episode{'s' if len(plan) != 1 else ''}, "
+            f"but playback failed."
+        )
+    )
+    return _base_result(
+        success=success,
+        status="playing" if success else "playback_failed",
+        operation=operation,
+        intent="Series",
+        query=None,
+        message=message,
+        jellyfin_id=first_item.get("id"),
+        item=first_item,
+        playback_plan=plan,
+        media_player=media_player,
+        queue_response=last_queue_response,
+        playback_response=playback,
+    )
+
+
+async def async_resume_series(
+    hass: Any,
+    runtime: JellyfinAssistRuntime,
+    *,
+    series_id: str,
+    media_player: str,
+    context: Any = None,
+) -> dict[str, Any]:
+    """Resume an incomplete series from its first unwatched episode (§2.3).
+
+    Mirror of the album resume flow (D3): one-time UserData seed when no
+    record exists (BR3), pointer-driven target selection, completed
+    episodes removed from the queue, and the first remaining episode played
+    with its saved Jellyfin position (no start-position override). The
+    pointer is never advanced here — queueing and selection never move it
+    (BR4); only the advancement hooks do.
+    """
+    # Not a playlist play/resume; clear the origin so the Q6 repeat-wrap
+    # reset and the playlist completion hook do not touch the playlist store.
+    runtime.queued_playlist_id = None
+    # Resume is an explicit "continue" operation: it never carries the
+    # restart-cycle 0:00 forcing marker (BR1).
+    runtime.restart_cycle_episode_ids = frozenset()
+
+    store = runtime.series_tracking_store
+    user_id = runtime.user_id
+
+    raw_items, failure = await _async_fetch_series_episodes(
+        hass, runtime, series_id, context=context
+    )
+    if failure is not None:
+        message = (
+            "The Jellyfin series episode list is incomplete; refusing to "
+            "resume a partial series."
+            if failure == "series_list_unavailable"
+            else "I could not retrieve the series episodes from Jellyfin."
+        )
+        return _base_result(
+            success=False,
+            status=failure,
+            operation="resume_series",
+            intent="Series",
+            query=None,
+            message=message,
+            jellyfin_id=series_id,
+            media_player=media_player,
+        )
+    if not raw_items:
+        return _base_result(
+            success=False,
+            status="series_empty",
+            operation="resume_series",
+            intent="Series",
+            query=None,
+            message="That series has no episodes in Jellyfin.",
+            jellyfin_id=series_id,
+            media_player=media_player,
+        )
+
+    await _async_seed_series_record(runtime, series_id, raw_items)
+
+    completed_ids: frozenset[str] = frozenset()
+    pointer_episode_id: str | None = None
+    if store is not None and user_id:
+        try:
+            completed_ids = store.completed_ids(user_id, series_id)
+            pointer_episode_id = store.pointer(user_id, series_id)
+        except Exception:
+            _LOGGER.debug(
+                "Series tracking: state read failed for %s; resuming from episode 1",
+                series_id,
+                exc_info=True,
+            )
+
+    full_plan = [
+        _series_episode_item(
+            raw, series_name=_text(raw.get("SeriesName")) or "", series_id=series_id, default_season=1
+        )
+        for raw in raw_items
+    ]
+    target_index, target_status = _series_resume_target(
+        full_plan, completed_ids, pointer_episode_id
+    )
+    if target_status != "target" or target_index is None:
+        message = (
+            "Every episode of this series is already complete."
+            if target_status == "series_complete"
+            else "This series has no unwatched episodes after the current resume point."
+        )
+        return _base_result(
+            success=False,
+            status=target_status,
+            operation="resume_series",
+            intent="Series",
+            query=None,
+            message=message,
+            jellyfin_id=series_id,
+            media_player=media_player,
+            total_episodes=len(full_plan),
+            completed_episodes=len(completed_ids),
+        )
+
+    plan = [
+        item
+        for item in full_plan[target_index:]
+        if _text(item.get("id")) not in completed_ids
+    ]
+    if not plan:
+        return _base_result(
+            success=False,
+            status="series_complete",
+            operation="resume_series",
+            intent="Series",
+            query=None,
+            message="Every episode of this series is already complete.",
+            jellyfin_id=series_id,
+            media_player=media_player,
+            total_episodes=len(full_plan),
+            completed_episodes=len(completed_ids),
+        )
+
+    result = await _async_execute_series_plan(
+        hass,
+        runtime,
+        plan,
+        series_id=series_id,
+        media_player=media_player,
+        operation="resume_series",
+        start_position_ticks=None,
+        verb="Resuming series",
+        context=context,
+    )
+    result["total_episodes"] = len(full_plan)
+    result["completed_episodes"] = len(completed_ids)
+    result["remaining_episodes"] = len(plan)
+    return result
+
+
+async def async_restart_series(
+    hass: Any,
+    runtime: JellyfinAssistRuntime,
+    *,
+    series_id: str,
+    media_player: str,
+    context: Any = None,
+) -> dict[str, Any]:
+    """Restart a series from episode 1 at 0:00 (BR1/§2.4).
+
+    Persists the initialized-but-empty record FIRST so the lazy seed can
+    never reimport prior Jellyfin history, queues every episode (no
+    completed filter), and plays the first at an explicit 0:00. The
+    restart-cycle episode IDs are carried on the runtime so queue
+    advancement also starts each cycle episode at 0:00. Jellyfin playback
+    positions are never cleared destructively (BR1 — separate approval
+    required); 0:00 is a play-time override only.
+    """
+    runtime.queued_playlist_id = None
+
+    store = runtime.series_tracking_store
+    user_id = runtime.user_id
+
+    raw_items, failure = await _async_fetch_series_episodes(
+        hass, runtime, series_id, context=context
+    )
+    if failure is not None:
+        message = (
+            "The Jellyfin series episode list is incomplete; refusing to "
+            "restart a partial series."
+            if failure == "series_list_unavailable"
+            else "I could not retrieve the series episodes from Jellyfin."
+        )
+        return _base_result(
+            success=False,
+            status=failure,
+            operation="restart_series",
+            intent="Series",
+            query=None,
+            message=message,
+            jellyfin_id=series_id,
+            media_player=media_player,
+        )
+    if not raw_items:
+        return _base_result(
+            success=False,
+            status="series_empty",
+            operation="restart_series",
+            intent="Series",
+            query=None,
+            message="That series has no episodes in Jellyfin.",
+            jellyfin_id=series_id,
+            media_player=media_player,
+        )
+
+    # BR1: persist the initialized-but-empty record before anything else can
+    # seed from Jellyfin history. Best-effort: a failed reset does not block
+    # the restart itself (the full queue still plays from episode 1).
+    if store is not None and user_id:
+        try:
+            await store.reset_series(user_id, series_id)
+        except Exception:
+            _LOGGER.debug(
+                "Series tracking: restart reset failed for %s; continuing",
+                series_id,
+                exc_info=True,
+            )
+
+    full_plan = [
+        _series_episode_item(
+            raw, series_name=_text(raw.get("SeriesName")) or "", series_id=series_id, default_season=1
+        )
+        for raw in raw_items
+    ]
+    # BR1: carry the cycle so queue advancement (which plays the next item
+    # without an explicit start-ticks argument) also starts at 0:00.
+    runtime.restart_cycle_episode_ids = frozenset(
+        episode_id
+        for episode_id in (_text(item.get("id")) for item in full_plan)
+        if episode_id
+    )
+
+    result = await _async_execute_series_plan(
+        hass,
+        runtime,
+        full_plan,
+        series_id=series_id,
+        media_player=media_player,
+        operation="restart_series",
+        start_position_ticks=0,
+        verb="Restarting series",
+        context=context,
+    )
+    result["total_episodes"] = len(full_plan)
+    result["remaining_episodes"] = len(full_plan)
+    return result
 
 
 async def async_play_playlist(

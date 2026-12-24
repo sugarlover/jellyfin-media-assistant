@@ -35,8 +35,8 @@ def run(coro: Any) -> Any:
 
 
 def test_native_intent_inventory_is_complete_and_described() -> None:
-    assert len(NATIVE_INTENT_TYPES) == 33
-    assert len(set(NATIVE_INTENT_TYPES)) == 33
+    assert len(NATIVE_INTENT_TYPES) == 35
+    assert len(set(NATIVE_INTENT_TYPES)) == 35
     assert set(NATIVE_INTENT_TYPES) == set(INTENT_DESCRIPTIONS)
     assert all(name.startswith("JellyfinAssist") for name in NATIVE_INTENT_TYPES)
 

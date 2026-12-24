@@ -46,7 +46,8 @@ JMA_PLAY_TOOL_NAME = "jma.play"
 JMA_QUEUE_TOOL_NAME = "jma.queue"
 
 # Canonical jma.play mode values offered to the LLM (Card 2).
-JMA_PLAY_MODES = ("play", "queue")
+# Stage 3: resume/restart operate on exactly one Series item (design §2.9).
+JMA_PLAY_MODES = ("play", "queue", "resume", "restart")
 
 # Canonical jma.queue action values offered to the LLM (Card 2 / AC5).
 JMA_QUEUE_ACTIONS = ("status", "shuffle", "repeat", "clear")
@@ -150,8 +151,11 @@ JMA_PLAY_DESCRIPTION = (
     "and unknown or stale IDs are reported, never fabricated. Alternatively "
     "set similar_to_current=true to play songs similar to the currently "
     "playing song (Audio-only genre-family similarity, reported as "
-    "similarity 'genre_family'). mode is 'play' (default: start playback) or "
-    "'queue' (add to the queue without starting). requested_count (1-20) is "
+    "similarity 'genre_family'). mode is 'play' (default: start playback), "
+    "'queue' (add to the queue without starting), 'resume' (continue an "
+    "incomplete series from its first unwatched episode; requires exactly "
+    "one series item_id) or 'restart' (restart a series from the beginning "
+    "at 0:00; requires exactly one series item_id). requested_count (1-20) is "
     "how many items you want; if the catalog has fewer, the ones that exist "
     "are played and requested/actual/shortfall are reported. media_player is "
     "an optional player name; when it is missing or ambiguous the call fails "
@@ -790,7 +794,8 @@ def coerce_play_args(tool_args: Any) -> tuple[dict[str, Any], str | None]:
     resolvable tagged string, or a tagged array whose items all resolve makes
     the whole call return ``({}, <shape-specific error>)`` — no partial
     extraction. Likewise, ``similar_to_current``
-    (boolean, D6), ``mode`` (``play`` or ``queue``, default ``play``),
+    (boolean, D6), ``mode`` (one of ``JMA_PLAY_MODES``: ``play``, ``queue``,
+    ``resume``, ``restart``; default ``play``),
     ``requested_count`` (integer 1..``JMA_PLAY_MAX_ITEMS``, D8) and
     ``media_player`` (optional player phrase, resolved later per D11). At
     least one of ``item_ids`` or ``similar_to_current`` is required.
@@ -838,6 +843,15 @@ def coerce_play_args(tool_args: Any) -> tuple[dict[str, Any], str | None]:
     if mode not in JMA_PLAY_MODES:
         return {}, f"mode must be one of: {', '.join(JMA_PLAY_MODES)}"
     args["mode"] = mode
+
+    if mode in {"resume", "restart"}:
+        # Stage 3 (§2.9): resume/restart need exactly one Series item; they
+        # bypass generic container expansion and never accept similarity.
+        if args.get("similar_to_current"):
+            return {}, "mode resume/restart requires item_ids and cannot use similar_to_current"
+        mode_ids = args.get("item_ids")
+        if not isinstance(mode_ids, list) or len(mode_ids) != 1:
+            return {}, "mode resume/restart requires exactly one item_id"
 
     if tool_args.get("requested_count") is not None:
         raw_count = tool_args.get("requested_count")
