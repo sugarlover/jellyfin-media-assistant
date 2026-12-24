@@ -1533,10 +1533,18 @@ async def _async_execute_playback_plan(
         )
 
     if operation == "play":
-        # Stage 3 (BR1): a fresh play rebuild replaces the active queue, so a
-        # prior restart-cycle forcing marker no longer applies. Add /
-        # insert_next deliberately keep the marker (the cycle continues).
-        runtime.restart_cycle_episode_ids = frozenset()
+        # Stage 3 (BR1/B2): a fresh play rebuild replaces the active queue,
+        # so a prior restart-cycle forcing marker no longer applies -- but
+        # only for the player that owns the cycle. Unrelated playback on
+        # another player must never clear or leak it. Add/insert_next
+        # deliberately keep the marker (the cycle continues).
+        if _owns_restart_cycle(runtime, media_player):
+            runtime.restart_cycle_episode_ids = frozenset()
+            runtime.restart_cycle_media_player = None
+        # The queue for this player is rebuilt, so any persisted cycle entry
+        # for (user, player) ends here -- the consumer reads it per-player.
+        if runtime.series_tracking_store is not None and runtime.user_id:
+            await _async_clear_restart_cycle_persisted(runtime, media_player)
 
     session = await async_prepare_play_session(hass, runtime, media_player=media_player)
     if not session.get("success", False):
@@ -1961,7 +1969,13 @@ async def async_media_orchestrator(
                 }
                 lines = [
                     f'I found {len(pending_items)} possible matches for "{series_resolution.get("query", resolved_query)}".',
-                    *[f"{n}. {item['name']}" for n, item in enumerate(pending_items, start=1)],
+                    # B3: same-named candidates need distinguishing metadata
+                    # (production year) in the selection prompt.
+                    *[
+                        f"{n}. {item['name']}"
+                        + (f" ({item['year']})" if item.get("year") else "")
+                        for n, item in enumerate(pending_items, start=1)
+                    ],
                     "Please select a number.",
                 ]
                 pending_response = _base_result(
@@ -2406,6 +2420,34 @@ async def async_play_pending_media(
             media_player_name=pending_player_name,
             context=context,
         )
+        if pending_query:
+            result["query"] = pending_query
+        if pending_intent:
+            result["intent"] = pending_intent
+        if result.get("success", False):
+            runtime.pending_selection = None
+        return result
+
+    # B3: numbered Series resume/restart selections dispatch directly by
+    # `selected_id` -- never re-searching by title/year, which would make
+    # same-named candidates indistinguishable downstream.
+    if selected_type_key == "series" and pending_operation in ("resume", "restart"):
+        if pending_operation == "resume":
+            result = await async_resume_series(
+                hass,
+                runtime,
+                series_id=selected_id,
+                media_player=pending_player,
+                context=context,
+            )
+        else:
+            result = await async_restart_series(
+                hass,
+                runtime,
+                series_id=selected_id,
+                media_player=pending_player,
+                context=context,
+            )
         if pending_query:
             result["query"] = pending_query
         if pending_intent:
@@ -2951,6 +2993,45 @@ def _series_resume_target(
     return None, "series_progress_at_end"
 
 
+def _owns_restart_cycle(runtime: JellyfinAssistRuntime, media_player: str) -> bool:
+    """Return whether ``media_player`` owns the active restart cycle (B2)."""
+    return getattr(runtime, "restart_cycle_media_player", None) == media_player
+
+
+async def _async_clear_restart_cycle_persisted(
+    runtime: JellyfinAssistRuntime, media_player: str
+) -> None:
+    """Best-effort clear of the persisted ``(user, player)`` restart cycle."""
+    store = runtime.series_tracking_store
+    if store is None or not runtime.user_id:
+        return
+    try:
+        await store.clear_restart_cycle(runtime.user_id, media_player)
+    except Exception:
+        _LOGGER.debug(
+            "Series tracking: restart-cycle clear failed for %s; continuing",
+            media_player,
+            exc_info=True,
+        )
+
+
+async def _async_set_restart_cycle_persisted(
+    runtime: JellyfinAssistRuntime, media_player: str, episode_ids: frozenset[str]
+) -> None:
+    """Best-effort persist of the BR1 cycle for ``(user, player)`` (B2)."""
+    store = runtime.series_tracking_store
+    if store is None or not runtime.user_id:
+        return
+    try:
+        await store.set_restart_cycle(runtime.user_id, media_player, episode_ids)
+    except Exception:
+        _LOGGER.debug(
+            "Series tracking: restart-cycle persist failed for %s; continuing",
+            media_player,
+            exc_info=True,
+        )
+
+
 async def _async_fetch_series_episodes(
     hass: Any,
     runtime: JellyfinAssistRuntime,
@@ -2963,8 +3044,10 @@ async def _async_fetch_series_episodes(
     Returns ``(items, failure_status)``. ``failure_status`` is ``None`` on
     success; otherwise ``series_lookup_failed`` (query error or non-200) or
     ``series_list_unavailable`` — the returned items disagree with the API
-    total. Amendment 7: a retrieval failure is never reported as success and
-    never truncated into a partial plan.
+    total, no usable total is present, or an episode Id is invalid/duplicated
+    (B5: positive completeness evidence is required). Amendment 7: a
+    retrieval failure is never reported as success and never truncated into
+    a partial plan.
     """
     try:
         response = await _action(
@@ -2998,6 +3081,28 @@ async def _async_fetch_series_episodes(
                 int(total),
             )
             return [], "series_list_unavailable"
+    else:
+        # B5: a missing/invalid total is NOT positive evidence of
+        # completeness -- refuse rather than act on a possibly partial list.
+        _LOGGER.debug(
+            "Series tracking: episode list for %s has no usable total (%r)",
+            series_id,
+            total,
+        )
+        return [], "series_list_unavailable"
+    # B5: positive evidence the list is valid: every item carries a usable,
+    # unique episode Id. An item without one (or a duplicated Id) means the
+    # list cannot be trusted for completion/pointer decisions.
+    seen_ids: set[str] = set()
+    for item in raw_items:
+        item_id = _text(item.get("Id"))
+        if not item_id or item_id in seen_ids:
+            _LOGGER.debug(
+                "Series tracking: episode list for %s contains an invalid/duplicate Id",
+                series_id,
+            )
+            return [], "series_list_unavailable"
+        seen_ids.add(item_id)
     return raw_items, None
 
 
@@ -3225,11 +3330,19 @@ async def async_resume_series(
     # reset and the playlist completion hook do not touch the playlist store.
     runtime.queued_playlist_id = None
     # Resume is an explicit "continue" operation: it never carries the
-    # restart-cycle 0:00 forcing marker (BR1).
-    runtime.restart_cycle_episode_ids = frozenset()
+    # restart-cycle 0:00 forcing marker (BR1). B2: only the cycle's owning
+    # player clears it; unrelated playback elsewhere keeps its cycle.
+    owns_cycle = _owns_restart_cycle(runtime, media_player)
+    if owns_cycle:
+        runtime.restart_cycle_episode_ids = frozenset()
+        runtime.restart_cycle_media_player = None
 
     store = runtime.series_tracking_store
     user_id = runtime.user_id
+    # The queue for this player is rebuilt, so any persisted cycle entry for
+    # (user, player) ends here -- the consumer reads it per-player.
+    if store is not None and user_id:
+        await _async_clear_restart_cycle_persisted(runtime, media_player)
 
     raw_items, failure = await _async_fetch_series_episodes(
         hass, runtime, series_id, context=context
@@ -3398,16 +3511,30 @@ async def async_restart_series(
         )
 
     # BR1: persist the initialized-but-empty record before anything else can
-    # seed from Jellyfin history. Best-effort: a failed reset does not block
-    # the restart itself (the full queue still plays from episode 1).
+    # seed from Jellyfin history. B5: a failed reset is a real failure --
+    # the restart reports it instead of silently succeeding on stale
+    # tracking state (no queue mutation happens after this point).
     if store is not None and user_id:
         try:
             await store.reset_series(user_id, series_id)
         except Exception:
             _LOGGER.debug(
-                "Series tracking: restart reset failed for %s; continuing",
+                "Series tracking: restart reset failed for %s",
                 series_id,
                 exc_info=True,
+            )
+            return _base_result(
+                success=False,
+                status="tracking_reset_failed",
+                operation="restart_series",
+                intent="Series",
+                query=None,
+                message=(
+                    "I could not reset the series tracking state, so I did "
+                    "not restart the series."
+                ),
+                jellyfin_id=series_id,
+                media_player=media_player,
             )
 
     full_plan = [
@@ -3417,12 +3544,17 @@ async def async_restart_series(
         for raw in raw_items
     ]
     # BR1: carry the cycle so queue advancement (which plays the next item
-    # without an explicit start-ticks argument) also starts at 0:00.
-    runtime.restart_cycle_episode_ids = frozenset(
+    # without an explicit start-ticks argument) also starts at 0:00. B2:
+    # scope the in-memory marker to this player and persist it per
+    # (user, player) so the cycle survives an HA restart.
+    cycle_ids = frozenset(
         episode_id
         for episode_id in (_text(item.get("id")) for item in full_plan)
         if episode_id
     )
+    runtime.restart_cycle_episode_ids = cycle_ids
+    runtime.restart_cycle_media_player = media_player
+    await _async_set_restart_cycle_persisted(runtime, media_player, cycle_ids)
 
     result = await _async_execute_series_plan(
         hass,

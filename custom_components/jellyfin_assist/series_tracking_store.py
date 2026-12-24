@@ -11,17 +11,33 @@ pointer locally, keyed by ``(series, user)``::
                 "<user_id>": {
                     "completed_episode_ids": [...],
                     "resume_pointer": "<episode_id>" | None,
+                    "initialized": true | false,
                     "updated_at": <epoch float>,
                 }
+            }
+        },
+        "restart_cycles": {
+            "<user_id>": {
+                "<media_player>": {"episode_ids": [...], "updated_at": <epoch float>}
             }
         },
     }
 
 The resume pointer is the chronologically-furthest episode with established
 progress for the user (``max``-advance; an earlier episode never moves it
-back). It is advanced by the playback hooks only -- never from queueing or
-selection. ``reset_series`` writes an initialized-but-empty record (empty set
-+ null pointer) so lazy seeding cannot reimport prior Jellyfin history.
+back, and a write without usable ordering evidence never moves it at all).
+It is advanced by the playback hooks only -- never from queueing or
+selection.
+
+``initialized`` distinguishes a record seeded/created from real history
+(``mark_complete``, ``seed_record``, ``reset_series``) from a hook-created
+shell: ``has_record`` is True only for initialized records, so a playback
+hook that touches tracking first can never block the one-time Jellyfin
+history seed (B1).
+
+``restart_cycles`` persists the BR1 restart-cycle episode ids per
+``(user, media_player)`` so a fresh cycle survives an HA restart and stays
+isolated from playback on other players (B2).
 
 No Jellyfin API call is made here and no Jellyfin position is touched: this
 is local state only.
@@ -100,6 +116,9 @@ def _normalized_series_entry(state: Any) -> dict[str, Any] | None:
         "completed_episode_ids": completed_ids,
         "resume_pointer": pointer,
         "pointer_order": _normalized_pointer_order(state.get("resume_pointer_order")),
+        # B1: only history-seeded / history-mutated records count as
+        # initialized; a hook-created shell stays False.
+        "initialized": state.get("initialized") is True,
         "updated_at": float(updated_at),
     }
 
@@ -127,6 +146,39 @@ def _normalized_series(raw: Any) -> dict[str, dict[str, Any]]:
     return series_state
 
 
+def _normalized_restart_cycles(raw: Any) -> dict[str, dict[str, frozenset[str]]]:
+    """Return valid ``{user_id: {player: frozenset(episode_ids)}}`` cycles.
+
+    B2: the durable restart-cycle state. Malformed players/entries drop out;
+    an entry with no usable episode ids is treated as absent.
+    """
+    cycles: dict[str, dict[str, frozenset[str]]] = {}
+    if not isinstance(raw, Mapping):
+        return cycles
+    for user_id, players in raw.items():
+        normalized_user = _text(user_id)
+        if not normalized_user or not isinstance(players, Mapping):
+            continue
+        per_player: dict[str, frozenset[str]] = {}
+        for player, state in players.items():
+            normalized_player = _text(player)
+            if not normalized_player or not isinstance(state, Mapping):
+                continue
+            episode_ids = state.get("episode_ids")
+            if not isinstance(episode_ids, list):
+                continue
+            normalized_ids = frozenset(
+                episode_id
+                for episode_id in (_text(raw_id) for raw_id in episode_ids)
+                if episode_id
+            )
+            if normalized_ids:
+                per_player[normalized_player] = normalized_ids
+        if per_player:
+            cycles[normalized_user] = per_player
+    return cycles
+
+
 class SeriesTrackingStore:
     """Load/save and mutate the per-user, per-series completion set + pointer.
 
@@ -139,6 +191,7 @@ class SeriesTrackingStore:
         self._storage_key = storage_key
         self._lock = asyncio.Lock()
         self._series: dict[str, dict[str, Any]] = {}
+        self._restart_cycles: dict[str, dict[str, frozenset[str]]] = {}
 
     async def async_load(self) -> None:
         """Load the tracking document from storage into memory."""
@@ -150,8 +203,10 @@ class SeriesTrackingStore:
             ) from err
         if not isinstance(data, Mapping) or data.get("schema_version") != SERIES_TRACKING_SCHEMA_VERSION:
             self._series = {}
+            self._restart_cycles = {}
             return
         self._series = _normalized_series(data.get("series"))
+        self._restart_cycles = _normalized_restart_cycles(data.get("restart_cycles"))
 
     def _ensure_keys(self, user_id: str, series_id: str, *, episode_id: str | None = None) -> None:
         """Validate identifiers the same way the album store validates ids."""
@@ -174,6 +229,9 @@ class SeriesTrackingStore:
             if normalized in entry["completed_episode_ids"]:
                 return
             entry["completed_episode_ids"].append(normalized)
+            # B1: a playback hook never marks the record initialized -- only
+            # history seeding / explicit restart do -- so a hook-created
+            # shell can never block the one-time Jellyfin-history seed.
             entry["updated_at"] = time.time()
             await self._save()
 
@@ -181,9 +239,10 @@ class SeriesTrackingStore:
         """Advance the resume pointer to the chronologically-furthest episode.
 
         ``order`` is the episode's ``(season, episode)`` position in the
-        full ordered episode list; when present (and when the stored order
-        is comparable) the pointer only moves forward. Without order, the
-        pointer is replaced unconditionally.
+        full ordered episode list. The pointer only moves strictly forward:
+        a write without usable ordering evidence (missing/invalid/incomparable)
+        never moves an established pointer, and a non-forward order never does
+        either (B4).
         """
         self._ensure_keys(user_id, series_id, episode_id=episode_id)
         normalized = _text(episode_id)
@@ -191,11 +250,12 @@ class SeriesTrackingStore:
         async with self._lock:
             entry = self._entry(user_id, series_id)
             new_order = _normalized_pointer_order(order)
-            if new_order is not None and entry["pointer_order"] is not None:
-                if new_order < entry["pointer_order"]:
-                    # Rewatch / position write for an earlier episode: the
-                    # pointer never regresses.
-                    return
+            if new_order is None:
+                # B4: no usable ordering evidence -> the pointer never moves.
+                return
+            if entry["pointer_order"] is not None and new_order <= entry["pointer_order"]:
+                # Rewatch / non-forward write: the pointer never regresses.
+                return
             entry["resume_pointer"] = normalized
             entry["pointer_order"] = new_order
             entry["updated_at"] = time.time()
@@ -219,6 +279,7 @@ class SeriesTrackingStore:
                 "completed_episode_ids": [],
                 "resume_pointer": None,
                 "pointer_order": None,
+                "initialized": True,
                 "updated_at": time.time(),
             }
             await self._save()
@@ -247,14 +308,28 @@ class SeriesTrackingStore:
         assert normalized_user is not None and normalized_series is not None
         async with self._lock:
             entry = self._entry(normalized_user, normalized_series)
+            # B1: merge with any hook-recorded history -- seeding never
+            # discards progress a playback hook already captured.
             completed: list[str] = []
-            for raw_id in completed_episode_ids or ():
+            seen: set[str] = set()
+            for raw_id in (
+                *entry["completed_episode_ids"],
+                *(completed_episode_ids or ()),
+            ):
                 episode = _text(raw_id)
-                if episode and episode not in completed:
+                if episode and episode not in seen:
+                    seen.add(episode)
                     completed.append(episode)
             entry["completed_episode_ids"] = completed
-            entry["resume_pointer"] = normalized_pointer
-            entry["pointer_order"] = _normalized_pointer_order(pointer_order)
+            # B4/B1: the seeded pointer never regresses an established one.
+            new_order = _normalized_pointer_order(pointer_order)
+            current_order = entry["pointer_order"]
+            if current_order is None or (
+                new_order is not None and new_order > current_order
+            ):
+                entry["resume_pointer"] = normalized_pointer
+                entry["pointer_order"] = new_order
+            entry["initialized"] = True
             entry["updated_at"] = time.time()
             await self._save()
 
@@ -285,13 +360,65 @@ class SeriesTrackingStore:
                     "completed_episode_ids": list(entry["completed_episode_ids"]),
                     "resume_pointer": entry["resume_pointer"],
                     "resume_pointer_order": list(entry["pointer_order"]) if entry["pointer_order"] else None,
+                    "initialized": bool(entry.get("initialized", False)),
                     "updated_at": entry["updated_at"],
                 }
             if users_payload:
                 series_payload[series_id] = users_payload
+        cycles_payload: dict[str, dict[str, Any]] = {}
+        for user_id, players in self._restart_cycles.items():
+            per_player_payload: dict[str, Any] = {}
+            for player, episode_ids in players.items():
+                per_player_payload[player] = {
+                    "episode_ids": sorted(episode_ids),
+                    "updated_at": time.time(),
+                }
+            if per_player_payload:
+                cycles_payload[user_id] = per_player_payload
         await self._backend.async_save(
-            {"schema_version": SERIES_TRACKING_SCHEMA_VERSION, "series": series_payload}
+            {
+                "schema_version": SERIES_TRACKING_SCHEMA_VERSION,
+                "series": series_payload,
+                "restart_cycles": cycles_payload,
+            }
         )
+
+    async def set_restart_cycle(
+        self, user_id: str, media_player: str, episode_ids: Any
+    ) -> None:
+        """Persist the BR1 restart-cycle episode ids for ``(user, player)``.
+
+        An empty ``episode_ids`` clears the entry. The cycle is isolated per
+        user and player so unrelated playback can never clear or leak it
+        (B2). No Jellyfin position is touched.
+        """
+        normalized_user = _text(user_id)
+        normalized_player = _text(media_player)
+        if not normalized_user or not normalized_player:
+            raise ValueError("User id and media player are required")
+        ids = frozenset(
+            episode_id
+            for episode_id in (_text(raw) for raw in episode_ids or ())
+            if episode_id
+        )
+        async with self._lock:
+            players = self._restart_cycles.setdefault(normalized_user, {})
+            if ids:
+                players[normalized_player] = ids
+            else:
+                players.pop(normalized_player, None)
+                if not players:
+                    self._restart_cycles.pop(normalized_user, None)
+            await self._save()
+
+    def restart_cycle_ids(self, user_id: str, media_player: str) -> frozenset[str]:
+        """Return the persisted restart-cycle ids for ``(user, player)``."""
+        users = self._restart_cycles.get(_text(user_id) or "", {})
+        return users.get(_text(media_player) or "", frozenset())
+
+    async def clear_restart_cycle(self, user_id: str, media_player: str) -> None:
+        """Remove the persisted restart cycle for ``(user, player)``."""
+        await self.set_restart_cycle(user_id, media_player, ())
 
     def completed_ids(self, user_id: str, series_id: str) -> frozenset[str]:
         """Return the completed episode ids for one user/series."""
@@ -312,10 +439,17 @@ class SeriesTrackingStore:
         return entry["resume_pointer"]
 
     def has_record(self, user_id: str, series_id: str) -> bool:
-        """Return whether a (possibly initialized-but-empty) record exists."""
+        """Return whether an initialized record exists for ``(series, user)``.
+
+        B1: only history-seeded / explicit-restart records count. A
+        playback-hook-created shell (e.g. from an advancement completion or
+        pointer write before any seed) stays uninitialized so the one-time
+        Jellyfin-history seed can still run.
+        """
         self._ensure_keys(user_id, series_id)
         users = self._series.get(_text(series_id) or "", {})
-        return _text(user_id) in users
+        entry = users.get(_text(user_id) or "")
+        return bool(entry) and entry.get("initialized") is True
 
 
 __all__ = [

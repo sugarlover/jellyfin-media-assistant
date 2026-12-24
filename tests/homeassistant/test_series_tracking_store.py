@@ -134,12 +134,16 @@ def test_set_pointer_is_monotonic_max_advance() -> None:
     assert tracking.pointer(USER, SERIES) == EP_B
 
 
-def test_set_pointer_without_order_replaces_unconditionally() -> None:
+def test_set_pointer_without_order_never_moves_pointer() -> None:
+    # B4: a pointer write without usable ordering evidence never moves the
+    # pointer -- not on an empty store, and never for an established one.
     tracking, _ = store()
     run(tracking.set_pointer(USER, SERIES, EP_B))
+    assert tracking.pointer(USER, SERIES) is None
+    run(tracking.set_pointer(USER, SERIES, EP_B, order=(2, 1)))
     assert tracking.pointer(USER, SERIES) == EP_B
     run(tracking.set_pointer(USER, SERIES, EP_A))
-    assert tracking.pointer(USER, SERIES) == EP_A
+    assert tracking.pointer(USER, SERIES) == EP_B
 
 
 def test_pointer_order_survives_reload_for_monotonicity() -> None:
@@ -251,8 +255,9 @@ def test_load_drops_unknown_ids_and_structurally_invalid_entries() -> None:
 
 
 def test_load_keeps_initialized_empty_record() -> None:
-    # BR1: an initialized-but-empty record is structurally valid and must
-    # survive a reload (its existence is what blocks lazy re-seeding).
+    # BR1/B1: an initialized-but-empty record is structurally valid and must
+    # survive a reload (the persisted initialized flag is what blocks lazy
+    # re-seeding; a record without the flag is not evidence of init).
     backend = MemoryBackend(
         {
             "schema_version": SERIES_TRACKING_SCHEMA_VERSION,
@@ -261,6 +266,7 @@ def test_load_keeps_initialized_empty_record() -> None:
                     USER: {
                         "completed_episode_ids": [],
                         "resume_pointer": None,
+                        "initialized": True,
                         "updated_at": 10.0,
                     }
                 }

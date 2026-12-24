@@ -640,7 +640,10 @@ async def _async_write_session_position(
         # §2.1b / BR4: a successful position write (<95%) is genuine
         # playback progress -- advance the series resume pointer
         # best-effort. Queueing/selection never reaches this path.
-        await _async_advance_series_pointer(runtime, item_id)
+        # B4: a zero-tick write carries no genuine progress -- the pointer
+        # must not advance on it.
+        if ticks > 0:
+            await _async_advance_series_pointer(runtime, item_id)
 
 
 async def _async_finish_incomplete_session(

@@ -49,9 +49,12 @@ class JellyfinAssistRuntime:
     # advancement plays them without an explicit ticks argument, and
     # ``async_prepare_playback_item`` refetches UserData, so without this
     # marker a restarted episode would seek back to a stale Jellyfin
-    # position). In-memory like ``queued_playlist_id``: an HA restart drops
-    # the marker; the restart queue itself survives in the native queue.
+    # position). The in-memory copy is scoped to the owning player
+    # (``restart_cycle_media_player``) so unrelated playback on another
+    # player never clears it; the durable per-(user, player) copy lives in
+    # the series tracking store and survives an HA restart (B2).
     restart_cycle_episode_ids: frozenset[str] = frozenset()
+    restart_cycle_media_player: str | None = None
     # Set by the play/resume playlist wiring (card 3) to the playlist id
     # whose tracks are currently loaded in the queue, so the completion hook
     # can mark a completed track against that playlist. ``None`` means no

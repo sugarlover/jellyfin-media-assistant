@@ -119,7 +119,20 @@ async def async_play_item(
     # UserData, so without this marker a restarted episode would seek back
     # to a stale Jellyfin position. An explicit ticks argument always wins.
     if start_position_ticks is None:
+        # B2: the durable per-(user, player) copy in the tracking store is
+        # the source of truth -- it survives an HA restart, when the
+        # in-memory marker (and its owner) are lost. The in-memory marker
+        # is the fallback, scoped to its owning player so playback on
+        # another player never sees it.
         restart_ids = getattr(runtime, "restart_cycle_episode_ids", frozenset())
+        owner = getattr(runtime, "restart_cycle_media_player", None)
+        if owner and owner != media_player:
+            restart_ids = frozenset()
+        store = runtime.series_tracking_store
+        if store is not None and runtime.user_id:
+            persisted = store.restart_cycle_ids(runtime.user_id, media_player)
+            if persisted:
+                restart_ids = persisted
         if restart_ids and item_id in restart_ids:
             start_position_ticks = 0
 
