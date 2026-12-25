@@ -101,6 +101,7 @@ class _FakeSeriesStore:
         pointer: str | None = None,
         pointer_order: tuple[float, ...] | None = None,
         has_record: bool = True,
+        cycles: dict[tuple[str, str], set[str]] | None = None,
     ) -> None:
         self._completed: dict[str, Any] = {}
         if completed is not None:
@@ -111,6 +112,10 @@ class _FakeSeriesStore:
         self._pointer_order: dict[str, tuple[float, ...]] = {}
         if pointer_order is not None:
             self._pointer_order[_SERIES] = tuple(pointer_order)
+        self._cycles: dict[tuple[str, str], set[str]] = {
+            (user, player): set(ids)
+            for (user, player), ids in (cycles or {}).items()
+        }
         self._has_record = has_record
         self.reset_called_with: list[tuple[str, str]] = []
         self.marked: list[tuple[str, str, str]] = []
@@ -174,6 +179,25 @@ class _FakeSeriesStore:
                 "order": pointer_order,
             }
         )
+
+    def restart_cycle_ids(self, user_id: str, media_player: str) -> frozenset[str]:
+        return frozenset(self._cycles.get((user_id, media_player), set()))
+
+    async def set_restart_cycle(
+        self, user_id: str, media_player: str, episode_ids: Any
+    ) -> None:
+        ids = {_text(raw) for raw in episode_ids or () if _text(raw)}
+        if ids:
+            self._cycles[(user_id, media_player)] = ids
+        else:
+            self._cycles.pop((user_id, media_player), None)
+
+    async def clear_restart_cycle(self, user_id: str, media_player: str) -> None:
+        self._cycles.pop((user_id, media_player), None)
+
+
+def _text(value: Any) -> str:
+    return str(value).strip() if value is not None else ""
 
 
 def _make_raw_episode(

@@ -623,3 +623,352 @@ def test_b5_restart_reset_failure_reports_failure() -> None:
     assert SERVICE_QUEUE_CLEAR not in services_called
     assert SERVICE_QUEUE_ADD not in services_called
     assert play_calls == []
+
+
+# ---------------------------------------------------------------------------
+# Fred's follow-up review of b29de0b: B2 cycle preservation (primary) and
+# B1/B4/B5 hardening. Same surfaces, red-first regressions.
+# ---------------------------------------------------------------------------
+
+
+def _real_flow_patches(
+    episodes: list[dict[str, Any]],
+    *,
+    chromecast_calls: list[dict[str, Any]],
+    services_called: list[str] | None = None,
+) -> list[Any]:
+    """Patch set for the REAL resume/restart flow (B2 must not mock away
+    the cycle consumer): fake HA action + prepare, the real
+    ``orchestration.async_play_item`` -> real ``media_actions.async_play_item``
+    with ``async_play_on_chromecast`` recorded."""
+
+    async def _fake_chromecast(
+        hass: Any,
+        rt: Any,
+        *,
+        target_entity_id: str,
+        item_id: str,
+        start_position_ticks: Any = None,
+    ) -> dict[str, Any]:
+        chromecast_calls.append({"item_id": item_id, "ticks": start_position_ticks})
+        return {"success": True}
+
+    return [
+        patch(
+            "custom_components.jellyfin_assist.orchestration._action",
+            new=_make_fake_action(episodes, services_called=services_called),
+        ),
+        patch(
+            "custom_components.jellyfin_assist.orchestration.async_prepare_play_session",
+            new=AsyncMock(return_value={"success": True}),
+        ),
+        patch(
+            "custom_components.jellyfin_assist.media_actions.async_play_on_chromecast",
+            new=_fake_chromecast,
+        ),
+    ]
+
+
+def test_b1_delayed_seed_after_restart_never_reimports_history() -> None:
+    # B1 (hardening): the caller's has_record gate runs BEFORE the seed
+    # write; a restart landing in between must not be undone. The
+    # check-and-seed is atomic under the store's mutation lock: an
+    # initialized record is never re-seeded from prior Jellyfin history.
+    store = _store_with()
+    # The delayed seed's gate runs first: no record exists yet.
+    assert store.has_record(_USER, _SERIES) is False
+    # An explicit restart lands before the delayed seed writes.
+    run(store.reset_series(_USER, _SERIES))
+    # The delayed seed now writes the OLD Jellyfin history.
+    run(
+        store.seed_record(
+            _USER,
+            _SERIES,
+            completed_episode_ids=["s1e1", "s1e2"],
+            pointer_episode_id="s1e2",
+            pointer_order=(1.0, 2.0),
+        )
+    )
+    # No reimport: the initialized-but-empty restart record stands.
+    assert store.has_record(_USER, _SERIES) is True
+    assert store.completed_ids(_USER, _SERIES) == frozenset()
+    assert store.pointer(_USER, _SERIES) is None
+    # Control: an UNinitialized (hook-created) record still seeds -- the
+    # initialized skip never breaks fresh seeding (existing B1 test covers
+    # the merge; here only the skip boundary is asserted).
+    store2 = _store_with()
+    run(store2.mark_complete(_USER, _SERIES, "s1e9"))
+    assert store2.has_record(_USER, _SERIES) is False
+    run(
+        store2.seed_record(
+            _USER,
+            _SERIES,
+            completed_episode_ids=["s1e1"],
+            pointer_episode_id="s1e1",
+            pointer_order=(1.0, 1.0),
+        )
+    )
+    assert store2.completed_ids(_USER, _SERIES) == frozenset({"s1e1", "s1e9"})
+
+
+def test_b2_same_player_resume_preserves_cycle_and_partial_position() -> None:
+    # B2 (Fred, items a+b): same-player interruption -> resume keeps the
+    # cycle and uses its actual partial position. The resumed episode is
+    # exempted from the 0:00 forcing (the saved Jellyfin position IS the
+    # cycle's progress); the not-yet-viewed cycle episodes keep the
+    # forcing; the cycle itself survives the resume.
+    store = _store_with()
+    runtime = _make_runtime(series_tracking_store=store)
+    episodes = _episodes(0, seasons=[(1, 4)])
+    hass = _make_fake_hass()
+    services_called: list[str] = []
+    chromecast_calls: list[dict[str, Any]] = []
+    # Real restart: the cycle spans the whole series, e1 starts at 0:00.
+    with ExitStack() as stack:
+        for m in _real_flow_patches(
+            episodes, chromecast_calls=chromecast_calls, services_called=services_called
+        ):
+            stack.enter_context(m)
+        restart = run(
+            async_restart_series(
+                hass, runtime, series_id=_SERIES, media_player=_PLAYER
+            )
+        )
+    assert restart["status"] == "playing"
+    assert runtime.restart_cycle_episode_ids == frozenset(
+        {"s1e1", "s1e2", "s1e3", "s1e4"}
+    )
+    assert store.restart_cycle_ids(_USER, _PLAYER) == frozenset(
+        {"s1e1", "s1e2", "s1e3", "s1e4"}
+    )
+    assert chromecast_calls[-1] == {"item_id": "s1e1", "ticks": 0}
+    # Mid-cycle: e1/e2 watched to completion, e3 partially watched.
+    run(store.mark_complete(_USER, _SERIES, "s1e1"))
+    run(store.mark_complete(_USER, _SERIES, "s1e2"))
+    run(store.set_pointer(_USER, _SERIES, "s1e3", order=(1.0, 3.0)))
+    # Resume on the SAME player -- real flow, real store, real consumer.
+    with ExitStack() as stack:
+        for m in _real_flow_patches(
+            episodes, chromecast_calls=chromecast_calls, services_called=services_called
+        ):
+            stack.enter_context(m)
+        result = run(
+            async_resume_series(
+                hass, runtime, series_id=_SERIES, media_player=_PLAYER
+            )
+        )
+    assert result["status"] == "playing"
+    # (a) the cycle survives the resume, minus the interrupted episode.
+    assert runtime.restart_cycle_episode_ids == frozenset({"s1e1", "s1e2", "s1e4"})
+    assert store.restart_cycle_ids(_USER, _PLAYER) == frozenset(
+        {"s1e1", "s1e2", "s1e4"}
+    )
+    # (a) the resumed episode continues from its actual partial position
+    # (no forced 0:00).
+    assert chromecast_calls[-1] == {"item_id": "s1e3", "ticks": None}
+    # (b) the next not-yet-viewed cycle episode still starts at 0:00.
+    with ExitStack() as stack:
+        for m in _real_flow_patches(
+            episodes, chromecast_calls=chromecast_calls, services_called=services_called
+        ):
+            stack.enter_context(m)
+        run(
+            media_actions.async_play_item(
+                hass,
+                runtime,
+                item={"id": "s1e4", "name": "S1 E4"},
+                media_player=_PLAYER,
+            )
+        )
+    assert chromecast_calls[-1] == {"item_id": "s1e4", "ticks": 0}
+
+
+def test_b2_ha_restart_mid_cycle_resume_preserves_cycle_and_partial_position() -> None:
+    # B2 (Fred, item d): an HA restart mid-cycle preserves the cycle AND
+    # the partial position. The persisted (user, player) cycle survives
+    # the process restart; resume on the owning player exempts only the
+    # interrupted episode (actual partial position) and keeps the 0:00
+    # forcing for the rest of the cycle.
+    store = _store_with()
+    runtime = _make_runtime(series_tracking_store=store)
+    episodes = _episodes(0, seasons=[(1, 4)])
+    hass = _make_fake_hass()
+    services_called: list[str] = []
+    chromecast_calls: list[dict[str, Any]] = []
+    with ExitStack() as stack:
+        for m in _real_flow_patches(
+            episodes, chromecast_calls=chromecast_calls, services_called=services_called
+        ):
+            stack.enter_context(m)
+        restart = run(
+            async_restart_series(
+                hass, runtime, series_id=_SERIES, media_player=_PLAYER
+            )
+        )
+    assert restart["status"] == "playing"
+    # Mid-cycle progress: e1/e2 complete, e3 partially watched.
+    run(store.mark_complete(_USER, _SERIES, "s1e1"))
+    run(store.mark_complete(_USER, _SERIES, "s1e2"))
+    run(store.set_pointer(_USER, _SERIES, "s1e3", order=(1.0, 3.0)))
+    # HA restart: a FRESH runtime (in-memory marker + owner lost; the
+    # persisted cycle is the source of truth), same store.
+    runtime2 = _make_runtime(series_tracking_store=store)
+    with ExitStack() as stack:
+        for m in _real_flow_patches(
+            episodes, chromecast_calls=chromecast_calls, services_called=services_called
+        ):
+            stack.enter_context(m)
+        result = run(
+            async_resume_series(
+                hass, runtime2, series_id=_SERIES, media_player=_PLAYER
+            )
+        )
+    assert result["status"] == "playing"
+    # (d) the interrupted episode resumes from its actual partial position.
+    assert chromecast_calls[-1] == {"item_id": "s1e3", "ticks": None}
+    # (d) the cycle survives, minus the resumed episode.
+    assert store.restart_cycle_ids(_USER, _PLAYER) == frozenset(
+        {"s1e1", "s1e2", "s1e4"}
+    )
+    # (d) the next cycle episode still starts at 0:00.
+    with ExitStack() as stack:
+        for m in _real_flow_patches(
+            episodes, chromecast_calls=chromecast_calls, services_called=services_called
+        ):
+            stack.enter_context(m)
+        run(
+            media_actions.async_play_item(
+                hass,
+                runtime2,
+                item={"id": "s1e4", "name": "S1 E4"},
+                media_player=_PLAYER,
+            )
+        )
+    assert chromecast_calls[-1] == {"item_id": "s1e4", "ticks": 0}
+
+
+def test_b4_non_finite_order_never_overwrites_established_pointer() -> None:
+    # B4 (hardening): ordering evidence must be finite and comparable.
+    # inf compares "forward" against every established order and nan
+    # comparisons are undefined -- neither may move the pointer.
+    store = _store_with()
+    run(store.set_pointer(_USER, _SERIES, "s1e1", order=(1.0, 1.0)))
+    run(store.set_pointer(_USER, _SERIES, "s2e5", order=(float("inf"), 5.0)))
+    assert store.pointer(_USER, _SERIES) == "s1e1"
+    run(store.set_pointer(_USER, _SERIES, "s2e5", order=(float("nan"), 5.0)))
+    assert store.pointer(_USER, _SERIES) == "s1e1"
+    # Control: valid finite forward order still advances the pointer.
+    run(store.set_pointer(_USER, _SERIES, "s2e5", order=(2.0, 5.0)))
+    assert store.pointer(_USER, _SERIES) == "s2e5"
+
+
+def test_b5_malformed_episode_metadata_controlled_failure() -> None:
+    # B5 (hardening): malformed episode metadata must return a controlled
+    # failure WITHOUT changing existing tracking or the queue -- no reset
+    # before a fully validated plan. Red at b29de0b: restart reset the
+    # tracking first, then the non-numeric episode number crashed plan
+    # construction (uncontrolled); a missing name queued an unplayable
+    # item.
+    episodes = _episodes(0, seasons=[(1, 3)])
+
+    def _crash(raw: dict[str, Any]) -> None:
+        raw["IndexNumber"] = "not-a-number"
+
+    def _noname(raw: dict[str, Any]) -> None:
+        raw.pop("Name")
+
+    for label, mutate in (("crash", _crash), ("noname", _noname)):
+        # --- restart: established progress must survive the refusal.
+        store = _store_with()
+        run(store.mark_complete(_USER, _SERIES, "s1e1"))
+        runtime = _make_runtime(series_tracking_store=store)
+        bad = deepcopy(episodes)
+        mutate(bad[1])
+        services_called: list[str] = []
+        play_calls: list[dict[str, Any]] = []
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch(
+                    "custom_components.jellyfin_assist.orchestration._action",
+                    new=_make_fake_action(bad, services_called=services_called),
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "custom_components.jellyfin_assist.orchestration.async_prepare_play_session",
+                    new=AsyncMock(return_value={"success": True}),
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "custom_components.jellyfin_assist.orchestration.async_play_item",
+                    new=_fake_play_recorder(play_calls),
+                )
+            )
+            try:
+                result = run(
+                    async_restart_series(
+                        _make_fake_hass(),
+                        runtime,
+                        series_id=_SERIES,
+                        media_player=_PLAYER,
+                    )
+                )
+            except Exception as err:
+                raise AssertionError(
+                    f"restart raised {err!r} instead of a controlled failure"
+                ) from err
+        assert result["success"] is False, label
+        assert result["status"] == "series_list_unavailable", label
+        assert SERVICE_QUEUE_CLEAR not in services_called
+        assert SERVICE_QUEUE_ADD not in services_called
+        assert play_calls == []
+        # The refusal never reset tracking: established progress stands.
+        assert store.completed_ids(_USER, _SERIES) == frozenset({"s1e1"})
+        assert store.pointer(_USER, _SERIES) is None
+        # --- resume: same controlled refusal, tracking + queue untouched.
+        store2 = _store_with()
+        runtime2 = _make_runtime(series_tracking_store=store2)
+        bad2 = deepcopy(episodes)
+        mutate(bad2[1])
+        services_called2: list[str] = []
+        play_calls2: list[dict[str, Any]] = []
+        with ExitStack() as stack:
+            stack.enter_context(
+                patch(
+                    "custom_components.jellyfin_assist.orchestration._action",
+                    new=_make_fake_action(bad2, services_called=services_called2),
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "custom_components.jellyfin_assist.orchestration.async_prepare_play_session",
+                    new=AsyncMock(return_value={"success": True}),
+                )
+            )
+            stack.enter_context(
+                patch(
+                    "custom_components.jellyfin_assist.orchestration.async_play_item",
+                    new=_fake_play_recorder(play_calls2),
+                )
+            )
+            try:
+                result2 = run(
+                    async_resume_series(
+                        _make_fake_hass(),
+                        runtime2,
+                        series_id=_SERIES,
+                        media_player=_PLAYER,
+                    )
+                )
+            except Exception as err:
+                raise AssertionError(
+                    f"resume raised {err!r} instead of a controlled failure"
+                ) from err
+        assert result2["success"] is False, label
+        assert result2["status"] == "series_list_unavailable", label
+        assert SERVICE_QUEUE_CLEAR not in services_called2
+        assert SERVICE_QUEUE_ADD not in services_called2
+        assert play_calls2 == []
+        assert store2.completed_ids(_USER, _SERIES) == frozenset()
+        assert store2.pointer(_USER, _SERIES) is None

@@ -3032,6 +3032,45 @@ async def _async_set_restart_cycle_persisted(
         )
 
 
+def _drop_restart_cycle_episode(
+    runtime: JellyfinAssistRuntime, media_player: str, episode_id: str
+) -> None:
+    """Remove one episode from the in-memory cycle (owning player only, B2).
+
+    The resumed episode leaves the 0:00 forcing set so it continues from
+    its actual partial position; every other cycle episode keeps it. When
+    the cycle empties, the owner is released with it.
+    """
+    if not _owns_restart_cycle(runtime, media_player):
+        return
+    remaining = frozenset(runtime.restart_cycle_episode_ids) - {episode_id}
+    runtime.restart_cycle_episode_ids = remaining
+    if not remaining:
+        runtime.restart_cycle_media_player = None
+
+
+async def _async_drop_restart_cycle_episode_persisted(
+    runtime: JellyfinAssistRuntime, media_player: str, episode_id: str
+) -> None:
+    """Best-effort removal of one episode from the persisted cycle (B2)."""
+    store = runtime.series_tracking_store
+    if store is None or not runtime.user_id:
+        return
+    try:
+        persisted = store.restart_cycle_ids(runtime.user_id, media_player)
+        if episode_id in persisted:
+            await store.set_restart_cycle(
+                runtime.user_id, media_player, persisted - {episode_id}
+            )
+    except Exception:
+        _LOGGER.debug(
+            "Series tracking: restart-cycle episode drop failed for %s; "
+            "continuing",
+            media_player,
+            exc_info=True,
+        )
+
+
 async def _async_fetch_series_episodes(
     hass: Any,
     runtime: JellyfinAssistRuntime,
@@ -3091,8 +3130,10 @@ async def _async_fetch_series_episodes(
         )
         return [], "series_list_unavailable"
     # B5: positive evidence the list is valid: every item carries a usable,
-    # unique episode Id. An item without one (or a duplicated Id) means the
-    # list cannot be trusted for completion/pointer decisions.
+    # unique episode Id, and the episode metadata supports plan
+    # construction -- a missing name or a non-numeric season/episode number
+    # makes the item unplayable and crashes construction, so it is refused
+    # with the same controlled status BEFORE any tracking/queue mutation.
     seen_ids: set[str] = set()
     for item in raw_items:
         item_id = _text(item.get("Id"))
@@ -3103,6 +3144,24 @@ async def _async_fetch_series_episodes(
             )
             return [], "series_list_unavailable"
         seen_ids.add(item_id)
+        for key in ("ParentIndexNumber", "IndexNumber"):
+            value = item.get(key)
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, (int, float))
+            ):
+                _LOGGER.debug(
+                    "Series tracking: episode list for %s contains malformed "
+                    "episode metadata",
+                    series_id,
+                )
+                return [], "series_list_unavailable"
+        if not _text(item.get("Name")):
+            _LOGGER.debug(
+                "Series tracking: episode list for %s contains an episode "
+                "without a name",
+                series_id,
+            )
+            return [], "series_list_unavailable"
     return raw_items, None
 
 
@@ -3324,25 +3383,24 @@ async def async_resume_series(
     episodes removed from the queue, and the first remaining episode played
     with its saved Jellyfin position (no start-position override). The
     pointer is never advanced here — queueing and selection never move it
-    (BR4); only the advancement hooks do.
+    (BR4); only the advancement hooks do. B2: the restart cycle survives
+    resume -- the resumed episode is exempted from the cycle's 0:00
+    forcing (its saved Jellyfin position is the cycle's actual progress)
+    while the rest of the cycle keeps it.
     """
     # Not a playlist play/resume; clear the origin so the Q6 repeat-wrap
     # reset and the playlist completion hook do not touch the playlist store.
     runtime.queued_playlist_id = None
-    # Resume is an explicit "continue" operation: it never carries the
-    # restart-cycle 0:00 forcing marker (BR1). B2: only the cycle's owning
-    # player clears it; unrelated playback elsewhere keeps its cycle.
+    # B2: the viewing cycle is independent of the player queue -- resume
+    # never clears it wholesale. Ownership decides the per-episode
+    # exemption below: the in-memory marker (same process) or the
+    # persisted (user, player) cycle (the latter survives an HA restart,
+    # when the in-memory marker and its owner are lost).
     owns_cycle = _owns_restart_cycle(runtime, media_player)
-    if owns_cycle:
-        runtime.restart_cycle_episode_ids = frozenset()
-        runtime.restart_cycle_media_player = None
-
     store = runtime.series_tracking_store
     user_id = runtime.user_id
-    # The queue for this player is rebuilt, so any persisted cycle entry for
-    # (user, player) ends here -- the consumer reads it per-player.
-    if store is not None and user_id:
-        await _async_clear_restart_cycle_persisted(runtime, media_player)
+    if not owns_cycle and store is not None and user_id:
+        owns_cycle = bool(store.restart_cycle_ids(user_id, media_player))
 
     raw_items, failure = await _async_fetch_series_episodes(
         hass, runtime, series_id, context=context
@@ -3438,6 +3496,18 @@ async def async_resume_series(
             completed_episodes=len(completed_ids),
         )
 
+    # B2: exempt the resumed episode from the cycle's 0:00 forcing -- it
+    # continues from its actual partial position (the saved Jellyfin
+    # position IS the cycle's progress). Every other cycle episode keeps
+    # the forcing, and the cycle itself survives the resume.
+    if owns_cycle:
+        target_id = _text(plan[0].get("id"))
+        if target_id:
+            _drop_restart_cycle_episode(runtime, media_player, target_id)
+            await _async_drop_restart_cycle_episode_persisted(
+                runtime, media_player, target_id
+            )
+
     result = await _async_execute_series_plan(
         hass,
         runtime,
@@ -3510,6 +3580,39 @@ async def async_restart_series(
             media_player=media_player,
         )
 
+    # B5: validate and construct the COMPLETE episode plan BEFORE the
+    # reset -- malformed episode metadata must fail with a controlled
+    # status and leave tracking + queue untouched (no reset before a
+    # fully validated plan). The fetch already refuses unusable metadata;
+    # this guard makes the ordering guarantee structural.
+    try:
+        full_plan = [
+            _series_episode_item(
+                raw, series_name=_text(raw.get("SeriesName")) or "", series_id=series_id, default_season=1
+            )
+            for raw in raw_items
+        ]
+    except (TypeError, ValueError):
+        _LOGGER.debug(
+            "Series tracking: restart plan construction failed for %s; "
+            "malformed episode metadata",
+            series_id,
+            exc_info=True,
+        )
+        return _base_result(
+            success=False,
+            status="series_list_unavailable",
+            operation="restart_series",
+            intent="Series",
+            query=None,
+            message=(
+                "The Jellyfin series episode list is incomplete; refusing to "
+                "restart a partial series."
+            ),
+            jellyfin_id=series_id,
+            media_player=media_player,
+        )
+
     # BR1: persist the initialized-but-empty record before anything else can
     # seed from Jellyfin history. B5: a failed reset is a real failure --
     # the restart reports it instead of silently succeeding on stale
@@ -3537,12 +3640,6 @@ async def async_restart_series(
                 media_player=media_player,
             )
 
-    full_plan = [
-        _series_episode_item(
-            raw, series_name=_text(raw.get("SeriesName")) or "", series_id=series_id, default_season=1
-        )
-        for raw in raw_items
-    ]
     # BR1: carry the cycle so queue advancement (which plays the next item
     # without an explicit start-ticks argument) also starts at 0:00. B2:
     # scope the in-memory marker to this player and persist it per

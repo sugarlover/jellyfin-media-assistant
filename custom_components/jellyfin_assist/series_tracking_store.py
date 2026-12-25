@@ -46,6 +46,7 @@ is local state only.
 from __future__ import annotations
 
 import asyncio
+import math
 import time
 from collections.abc import Mapping
 from typing import Any, Protocol
@@ -78,8 +79,10 @@ def _normalized_pointer_order(value: Any) -> tuple[float, ...] | None:
     """Return a monotonic-comparable order tuple, or None when invalid.
 
     The order keeps the max-advance invariant across reloads; only sequences
-    of real numbers (never bool) are trusted. An absent or invalid order
-    degrades to "replace unconditionally".
+    of finite real numbers (never bool) are trusted. Non-finite values are
+    not comparable evidence (B4): inf would compare "forward" against every
+    established order and nan comparisons are undefined. An absent or
+    invalid order degrades to "replace unconditionally".
     """
     if not isinstance(value, (list, tuple)):
         return None
@@ -87,7 +90,10 @@ def _normalized_pointer_order(value: Any) -> tuple[float, ...] | None:
     for item in value:
         if isinstance(item, bool) or not isinstance(item, (int, float)):
             return None
-        numbers.append(float(item))
+        number = float(item)
+        if not math.isfinite(number):
+            return None
+        numbers.append(number)
     return tuple(numbers) or None
 
 
@@ -296,8 +302,10 @@ class SeriesTrackingStore:
         """Bulk-write a one-time bootstrap record from Jellyfin UserData (BR3).
 
         Writes the completed set and the resume pointer in a single save.
-        Callers gate on ``has_record`` so an initialized-but-empty record
-        (the BR1 reset) is never re-seeded from prior Jellyfin history.
+        The initialization check is atomic under the mutation lock: an
+        initialized-but-empty record (the BR1 reset) is never re-seeded
+        from prior Jellyfin history, even when the caller's ``has_record``
+        gate ran before a restart landed.
         """
         if pointer_episode_id is not None and _text(pointer_episode_id) is None:
             raise ValueError("Episode id is required")
@@ -308,6 +316,12 @@ class SeriesTrackingStore:
         assert normalized_user is not None and normalized_series is not None
         async with self._lock:
             entry = self._entry(normalized_user, normalized_series)
+            # B1: check-and-seed is atomic under the mutation lock -- an
+            # initialized record (history-seeded or an explicit BR1 reset)
+            # is never re-seeded, even when the caller's has_record gate
+            # ran before a restart landed between gate and write.
+            if entry.get("initialized") is True:
+                return
             # B1: merge with any hook-recorded history -- seeding never
             # discards progress a playback hook already captured.
             completed: list[str] = []
