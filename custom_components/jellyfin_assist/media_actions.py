@@ -27,6 +27,44 @@ def _body(response: Mapping[str, Any]) -> dict[str, Any]:
     return dict(content) if isinstance(content, Mapping) else {}
 
 
+def _restart_cycle_zero_override(
+    runtime: JellyfinAssistRuntime, item_id: str
+) -> int | None:
+    """B2: 0 for a restart-cycle episode WITHOUT new-cycle progress evidence.
+
+    The cycle is per ``(user, series)``, independent of the player queue,
+    so every player plays cycle episodes under the same rule. Evidence of
+    genuine new-cycle progress is the tracking store's completed set and
+    resume pointer for ``(user, series)``: a restart resets both, and only
+    real playback writes them (BR4), so an episode in either has a saved
+    Jellyfin position that IS the cycle's progress and keeps it. Every
+    other cycle episode is forced to 0:00 -- stale pre-cycle positions
+    must never leak into the new cycle. The persisted cycle is the source
+    of truth (it survives an HA restart); the in-memory marker is the
+    same-process fallback (e.g. when the best-effort persist failed).
+    """
+    if not item_id:
+        return None
+    store = runtime.series_tracking_store
+    user_id = runtime.user_id
+    cycle_series: str | None = None
+    if store is not None and user_id:
+        cycle_series = store.find_restart_cycle_series(user_id, item_id)
+    if cycle_series is None:
+        if item_id not in getattr(runtime, "restart_cycle_episode_ids", frozenset()):
+            return None
+        cycle_series = getattr(runtime, "restart_cycle_series_id", None)
+    if cycle_series is None:
+        # In the cycle but no series to check evidence against: force.
+        return 0
+    if store is not None and user_id:
+        if item_id in store.completed_ids(user_id, cycle_series):
+            return None
+        if store.pointer(user_id, cycle_series) == item_id:
+            return None
+    return 0
+
+
 async def _queue_call(runtime: JellyfinAssistRuntime, operation: str, **kwargs: Any) -> dict[str, Any]:
     try:
         require_playback_target(runtime.playback_targets, str(kwargs.get("player") or ""))
@@ -113,28 +151,14 @@ async def async_play_item(
     # turn_on call cast CAST_SPLASH (the HA branded image), producing a
     # blue branded background around letterboxed videos.
 
-    # BR1/§2.4: episodes inside an active restart cycle always start at
-    # 0:00. Queue advancement plays the next item without an explicit
+    # BR1/§2.4: episodes inside an active restart cycle start at 0:00
+    # unless the new cycle has genuine progress recorded for them. Queue
+    # advancement plays the next item without an explicit
     # ``start_position_ticks`` and ``async_prepare_playback_item`` refetches
-    # UserData, so without this marker a restarted episode would seek back
+    # UserData, so without this forcing a restarted episode would seek back
     # to a stale Jellyfin position. An explicit ticks argument always wins.
     if start_position_ticks is None:
-        # B2: the durable per-(user, player) copy in the tracking store is
-        # the source of truth -- it survives an HA restart, when the
-        # in-memory marker (and its owner) are lost. The in-memory marker
-        # is the fallback, scoped to its owning player so playback on
-        # another player never sees it.
-        restart_ids = getattr(runtime, "restart_cycle_episode_ids", frozenset())
-        owner = getattr(runtime, "restart_cycle_media_player", None)
-        if owner and owner != media_player:
-            restart_ids = frozenset()
-        store = runtime.series_tracking_store
-        if store is not None and runtime.user_id:
-            persisted = store.restart_cycle_ids(runtime.user_id, media_player)
-            if persisted:
-                restart_ids = persisted
-        if restart_ids and item_id in restart_ids:
-            start_position_ticks = 0
+        start_position_ticks = _restart_cycle_zero_override(runtime, item_id)
 
     try:
         playback = await async_play_on_chromecast(

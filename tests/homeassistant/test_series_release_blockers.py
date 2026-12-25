@@ -145,12 +145,12 @@ def _run_resume(
 
 def test_b2_restart_cycle_survives_ha_restart() -> None:
     # B2: the restart-cycle marker must survive an HA restart — the durable
-    # copy lives in the series tracking store keyed by (user, player).
+    # copy lives in the series tracking store keyed by (user, series).
     payload = {
         "schema_version": SERIES_TRACKING_SCHEMA_VERSION,
         "series": {},
         "restart_cycles": {
-            _USER: {_PLAYER: {"episode_ids": ["s1e2"], "updated_at": 1.0}},
+            _USER: {_SERIES: {"episode_ids": ["s1e2"], "updated_at": 1.0}},
         },
     }
     store = _store_with(MemoryBackend(payload))
@@ -193,7 +193,8 @@ def test_b2_restart_cycle_survives_ha_restart() -> None:
 
 def test_b2_resume_on_other_player_preserves_restart_cycle() -> None:
     # B2: resume/play on another player must not clear the active restart
-    # cycle; the cycle is isolated per user + player (and per queue).
+    # cycle; the cycle is per (user, series), independent of the player
+    # queue.
     store = _store_with()
     player_x = "media_player.x"
     player_y = "media_player.y"
@@ -225,13 +226,14 @@ def test_b2_resume_on_other_player_preserves_restart_cycle() -> None:
             )
         )
     assert runtime.restart_cycle_episode_ids == cycle
-    # The persisted cycle for (user, player X) is untouched as well.
-    assert store.restart_cycle_ids(_USER, player_x) == cycle
+    # The persisted cycle for (user, series) is untouched as well.
+    assert store.restart_cycle_ids(_USER, _SERIES) == cycle
 
 
 def test_b2_unrelated_play_on_other_player_does_not_clear_cycle() -> None:
     # B2: an unrelated fresh play on another player must not clear the
-    # restart cycle belonging to the original player.
+    # restart cycle -- it is per (user, series), independent of the
+    # player queue.
     other_player = "media_player.other"
     runtime = _make_runtime(playback_targets=(_PLAYER, other_player))
     episodes = _episodes(0, seasons=[(1, 3)])
@@ -315,6 +317,285 @@ def test_b2_unrelated_play_on_other_player_does_not_clear_cycle() -> None:
             )
         )
     assert runtime.restart_cycle_episode_ids == cycle
+
+
+def test_b2_acceptance_same_player_resume_forces_zero_without_new_cycle_progress() -> (
+    None
+):
+    # Acceptance case (Fred's re-review of 0d44d77): restart a series,
+    # complete episode 1, interrupt before watching episode 2, then resume.
+    # Jellyfin still holds STALE pre-cycle positions (50s for episode 2,
+    # 60s for episode 3). Episode 2 has NO progress recorded in the new
+    # cycle, so it must start at 0:00 -- not resume from the stale saved
+    # position. Red at 0d44d77: the resume path exempted the resume target
+    # from the 0:00 forcing unconditionally (ticks None -> Jellyfin resumes
+    # at the stale 50s position).
+    store = _store_with()
+    runtime = _make_runtime(series_tracking_store=store)
+    episodes = _episodes(0, seasons=[(1, 4)])
+    chromecast_calls: list[dict[str, Any]] = []
+
+    with ExitStack() as stack:
+        for m in _real_flow_patches(episodes, chromecast_calls=chromecast_calls):
+            stack.enter_context(m)
+        restart = run(
+            async_restart_series(
+                _make_fake_hass(), runtime, series_id=_SERIES, media_player=_PLAYER
+            )
+        )
+    assert restart["status"] == "playing"
+    assert chromecast_calls[-1] == {"item_id": "s1e1", "ticks": 0}
+
+    # Episode 1 completed in the new cycle; episode 2 never watched.
+    run(store.mark_complete(_USER, _SERIES, "s1e1"))
+    run(store.set_pointer(_USER, _SERIES, "s1e1", order=(1.0, 1.0)))
+
+    # Resume on the SAME player: real flow, real store, real consumer.
+    with ExitStack() as stack:
+        for m in _real_flow_patches(episodes, chromecast_calls=chromecast_calls):
+            stack.enter_context(m)
+        result = run(
+            async_resume_series(
+                _make_fake_hass(), runtime, series_id=_SERIES, media_player=_PLAYER
+            )
+        )
+    assert result["status"] == "playing"
+    # Episode 2 is the resume target with no new-cycle progress -> 0:00.
+    assert chromecast_calls[-1] == {"item_id": "s1e2", "ticks": 0}
+
+
+def test_b2_acceptance_different_player_resume_forces_zero() -> None:
+    # Acceptance case (Fred): same scenario, resume on a DIFFERENT player.
+    # Cycle state is per (user, series), independent of the player queue:
+    # episodes 2 and 3 have no new-cycle progress, so they must start at
+    # 0:00 -- not the stale 50s/60s marks. Red at 0d44d77: the cycle was
+    # keyed (user, player), so the other player saw no cycle at all and
+    # Jellyfin resumed from the stale positions.
+    store = _store_with()
+    player_x = "media_player.x"
+    player_y = "media_player.y"
+    runtime = _make_runtime(
+        series_tracking_store=store, playback_targets=(player_x, player_y)
+    )
+    episodes = _episodes(0, seasons=[(1, 4)])
+    chromecast_calls: list[dict[str, Any]] = []
+
+    with ExitStack() as stack:
+        for m in _real_flow_patches(episodes, chromecast_calls=chromecast_calls):
+            stack.enter_context(m)
+        restart = run(
+            async_restart_series(
+                _make_fake_hass(), runtime, series_id=_SERIES, media_player=player_x
+            )
+        )
+    assert restart["status"] == "playing"
+
+    run(store.mark_complete(_USER, _SERIES, "s1e1"))
+    run(store.set_pointer(_USER, _SERIES, "s1e1", order=(1.0, 1.0)))
+
+    # Resume on player Y.
+    with ExitStack() as stack:
+        for m in _real_flow_patches(episodes, chromecast_calls=chromecast_calls):
+            stack.enter_context(m)
+        result = run(
+            async_resume_series(
+                _make_fake_hass(), runtime, series_id=_SERIES, media_player=player_y
+            )
+        )
+    assert result["status"] == "playing"
+    assert chromecast_calls[-1] == {"item_id": "s1e2", "ticks": 0}
+
+    # Queue advancement to episode 3 (played without an explicit ticks
+    # argument): still no new-cycle progress -> 0:00, not the stale 60s.
+    with ExitStack() as stack:
+        for m in _real_flow_patches(episodes, chromecast_calls=chromecast_calls):
+            stack.enter_context(m)
+        run(
+            media_actions.async_play_item(
+                _make_fake_hass(),
+                runtime,
+                item={"id": "s1e3", "name": "S01E03", "type": "Episode"},
+                media_player=player_y,
+            )
+        )
+    assert chromecast_calls[-1] == {"item_id": "s1e3", "ticks": 0}
+
+
+def test_b2_acceptance_ha_restart_resume_forces_zero() -> None:
+    # Acceptance case (Fred): an HA restart between the interruption and the
+    # resume must not invalidate the distinction. The persisted cycle (per
+    # (user, series)) survives; episode 2 has no new-cycle progress, so it
+    # must still start at 0:00. Red at 0d44d77: the persisted cycle was keyed
+    # (user, player) and the resume exempted the target, so the stale saved
+    # position applied.
+    store = _store_with()
+    runtime = _make_runtime(series_tracking_store=store)
+    episodes = _episodes(0, seasons=[(1, 4)])
+    chromecast_calls: list[dict[str, Any]] = []
+
+    with ExitStack() as stack:
+        for m in _real_flow_patches(episodes, chromecast_calls=chromecast_calls):
+            stack.enter_context(m)
+        restart = run(
+            async_restart_series(
+                _make_fake_hass(), runtime, series_id=_SERIES, media_player=_PLAYER
+            )
+        )
+    assert restart["status"] == "playing"
+
+    run(store.mark_complete(_USER, _SERIES, "s1e1"))
+    run(store.set_pointer(_USER, _SERIES, "s1e1", order=(1.0, 1.0)))
+
+    # HA restart: a fresh runtime loses the in-memory marker; the store is
+    # the only durable source.
+    runtime2 = _make_runtime(series_tracking_store=store)
+    with ExitStack() as stack:
+        for m in _real_flow_patches(episodes, chromecast_calls=chromecast_calls):
+            stack.enter_context(m)
+        result = run(
+            async_resume_series(
+                _make_fake_hass(), runtime2, series_id=_SERIES, media_player=_PLAYER
+            )
+        )
+    assert result["status"] == "playing"
+    assert chromecast_calls[-1] == {"item_id": "s1e2", "ticks": 0}
+
+
+def test_b2_acceptance_fresh_play_never_invalidates_cycle() -> None:
+    # Acceptance case (Fred): playing unrelated media must not invalidate the
+    # cycle distinction. Restart, complete episode 1, fresh-play a movie on
+    # the SAME player (which at 0d44d77 cleared the cycle it owned), then
+    # resume: episode 2 must still start at 0:00. The cycle is per
+    # (user, series), independent of the player queue.
+    store = _store_with()
+    runtime = _make_runtime(series_tracking_store=store)
+    episodes = _episodes(0, seasons=[(1, 4)])
+    chromecast_calls: list[dict[str, Any]] = []
+
+    with ExitStack() as stack:
+        for m in _real_flow_patches(episodes, chromecast_calls=chromecast_calls):
+            stack.enter_context(m)
+        restart = run(
+            async_restart_series(
+                _make_fake_hass(), runtime, series_id=_SERIES, media_player=_PLAYER
+            )
+        )
+    assert restart["status"] == "playing"
+
+    run(store.mark_complete(_USER, _SERIES, "s1e1"))
+    run(store.set_pointer(_USER, _SERIES, "s1e1", order=(1.0, 1.0)))
+
+    # Unrelated fresh play on the SAME player: a movie.
+    movie = {"id": "movie-1", "name": "Movie", "type": "Movie"}
+
+    async def _fake_action(
+        hass: Any, rt: Any, service: str, data: Any, *, context: Any = None
+    ) -> dict[str, Any]:
+        if service == SERVICE_RESOLVE_MEDIA_PLAYER:
+            return {
+                "success": True,
+                "media_player": data.get("media_player") or _PLAYER,
+                "media_player_name": "Test",
+                "query": None,
+            }
+        raise AssertionError(f"Unexpected service call: {service!r}")
+
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch(
+                "custom_components.jellyfin_assist.orchestration._action",
+                new=_fake_action,
+            )
+        )
+        stack.enter_context(
+            patch(
+                "custom_components.jellyfin_assist.orchestration.async_resolve_media_intent",
+                new=AsyncMock(
+                    return_value={
+                        "success": True,
+                        "status": "resolved",
+                        "items": [movie],
+                        "playback_plan": [movie],
+                    }
+                ),
+            )
+        )
+        stack.enter_context(
+            patch(
+                "custom_components.jellyfin_assist.orchestration.async_prepare_play_session",
+                new=AsyncMock(return_value={"success": False}),
+            )
+        )
+        run(
+            async_media_orchestrator(
+                _make_fake_hass(),
+                runtime,
+                query="Movie",
+                operation="play",
+                media_player=_PLAYER,
+            )
+        )
+
+    # The cycle distinction survives the unrelated play.
+    assert store.restart_cycle_ids(_USER, _SERIES) == frozenset(
+        {"s1e1", "s1e2", "s1e3", "s1e4"}
+    )
+
+    # Resume: episode 2 still has no new-cycle progress -> 0:00.
+    with ExitStack() as stack:
+        for m in _real_flow_patches(episodes, chromecast_calls=chromecast_calls):
+            stack.enter_context(m)
+        result = run(
+            async_resume_series(
+                _make_fake_hass(), runtime, series_id=_SERIES, media_player=_PLAYER
+            )
+        )
+    assert result["status"] == "playing"
+    assert chromecast_calls[-1] == {"item_id": "s1e2", "ticks": 0}
+
+
+def test_b2_partial_progress_on_other_player_resumes_from_new_cycle_position() -> (
+    None
+):
+    # Preservation (Fred): genuine new-cycle progress must survive a player
+    # change. Episode 2 was partially watched in the new cycle (the pointer
+    # sits on it -- advanced only by a real position write, BR4), so resuming
+    # on a DIFFERENT player must keep its saved (new-cycle) position: the
+    # evidence-based exemption is per (user, series), not per player.
+    store = _store_with()
+    player_x = "media_player.x"
+    player_y = "media_player.y"
+    runtime = _make_runtime(
+        series_tracking_store=store, playback_targets=(player_x, player_y)
+    )
+    episodes = _episodes(0, seasons=[(1, 4)])
+    chromecast_calls: list[dict[str, Any]] = []
+
+    with ExitStack() as stack:
+        for m in _real_flow_patches(episodes, chromecast_calls=chromecast_calls):
+            stack.enter_context(m)
+        restart = run(
+            async_restart_series(
+                _make_fake_hass(), runtime, series_id=_SERIES, media_player=player_x
+            )
+        )
+    assert restart["status"] == "playing"
+
+    run(store.mark_complete(_USER, _SERIES, "s1e1"))
+    run(store.set_pointer(_USER, _SERIES, "s1e2", order=(1.0, 2.0)))
+
+    # Resume on player Y: episode 2 has genuine new-cycle progress (pointer)
+    # -> it resumes from its saved position (ticks None), not 0:00.
+    with ExitStack() as stack:
+        for m in _real_flow_patches(episodes, chromecast_calls=chromecast_calls):
+            stack.enter_context(m)
+        result = run(
+            async_resume_series(
+                _make_fake_hass(), runtime, series_id=_SERIES, media_player=player_y
+            )
+        )
+    assert result["status"] == "playing"
+    assert chromecast_calls[-1] == {"item_id": "s1e2", "ticks": None}
 
 
 # ---------------------------------------------------------------------------
@@ -713,10 +994,11 @@ def test_b1_delayed_seed_after_restart_never_reimports_history() -> None:
 
 def test_b2_same_player_resume_preserves_cycle_and_partial_position() -> None:
     # B2 (Fred, items a+b): same-player interruption -> resume keeps the
-    # cycle and uses its actual partial position. The resumed episode is
-    # exempted from the 0:00 forcing (the saved Jellyfin position IS the
-    # cycle's progress); the not-yet-viewed cycle episodes keep the
-    # forcing; the cycle itself survives the resume.
+    # cycle intact and the resumed episode keeps its actual partial
+    # position: 0:00 forcing is evidence-based at play time, and the
+    # pointer on the resumed episode IS the new-cycle progress evidence.
+    # The not-yet-viewed cycle episodes keep the forcing; the cycle itself
+    # survives the resume.
     store = _store_with()
     runtime = _make_runtime(series_tracking_store=store)
     episodes = _episodes(0, seasons=[(1, 4)])
@@ -738,7 +1020,7 @@ def test_b2_same_player_resume_preserves_cycle_and_partial_position() -> None:
     assert runtime.restart_cycle_episode_ids == frozenset(
         {"s1e1", "s1e2", "s1e3", "s1e4"}
     )
-    assert store.restart_cycle_ids(_USER, _PLAYER) == frozenset(
+    assert store.restart_cycle_ids(_USER, _SERIES) == frozenset(
         {"s1e1", "s1e2", "s1e3", "s1e4"}
     )
     assert chromecast_calls[-1] == {"item_id": "s1e1", "ticks": 0}
@@ -758,10 +1040,13 @@ def test_b2_same_player_resume_preserves_cycle_and_partial_position() -> None:
             )
         )
     assert result["status"] == "playing"
-    # (a) the cycle survives the resume, minus the interrupted episode.
-    assert runtime.restart_cycle_episode_ids == frozenset({"s1e1", "s1e2", "s1e4"})
-    assert store.restart_cycle_ids(_USER, _PLAYER) == frozenset(
-        {"s1e1", "s1e2", "s1e4"}
+    # (a) the cycle survives the resume intact -- forcing is evidence-based
+    # at play time, so the cycle no longer needs per-episode mutation.
+    assert runtime.restart_cycle_episode_ids == frozenset(
+        {"s1e1", "s1e2", "s1e3", "s1e4"}
+    )
+    assert store.restart_cycle_ids(_USER, _SERIES) == frozenset(
+        {"s1e1", "s1e2", "s1e3", "s1e4"}
     )
     # (a) the resumed episode continues from its actual partial position
     # (no forced 0:00).
@@ -785,10 +1070,10 @@ def test_b2_same_player_resume_preserves_cycle_and_partial_position() -> None:
 
 def test_b2_ha_restart_mid_cycle_resume_preserves_cycle_and_partial_position() -> None:
     # B2 (Fred, item d): an HA restart mid-cycle preserves the cycle AND
-    # the partial position. The persisted (user, player) cycle survives
-    # the process restart; resume on the owning player exempts only the
-    # interrupted episode (actual partial position) and keeps the 0:00
-    # forcing for the rest of the cycle.
+    # the partial position. The persisted (user, series) cycle survives
+    # the process restart; resume keeps the resumed episode's actual
+    # partial position (the pointer is the new-cycle progress evidence)
+    # and the 0:00 forcing for the rest of the cycle.
     store = _store_with()
     runtime = _make_runtime(series_tracking_store=store)
     episodes = _episodes(0, seasons=[(1, 4)])
@@ -826,9 +1111,9 @@ def test_b2_ha_restart_mid_cycle_resume_preserves_cycle_and_partial_position() -
     assert result["status"] == "playing"
     # (d) the interrupted episode resumes from its actual partial position.
     assert chromecast_calls[-1] == {"item_id": "s1e3", "ticks": None}
-    # (d) the cycle survives, minus the resumed episode.
-    assert store.restart_cycle_ids(_USER, _PLAYER) == frozenset(
-        {"s1e1", "s1e2", "s1e4"}
+    # (d) the cycle survives the resume intact.
+    assert store.restart_cycle_ids(_USER, _SERIES) == frozenset(
+        {"s1e1", "s1e2", "s1e3", "s1e4"}
     )
     # (d) the next cycle episode still starts at 0:00.
     with ExitStack() as stack:

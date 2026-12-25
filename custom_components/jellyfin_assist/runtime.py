@@ -44,17 +44,18 @@ class JellyfinAssistRuntime:
     series_tracking_store: SeriesTrackingStore | None = None
 
     # Stage 3 (BR1/§2.4): episode IDs queued by the most recent
-    # ``restart_series`` cycle. While the restart queue is the active queue,
-    # ``async_play_item`` forces start-ticks 0 for these IDs (queue
-    # advancement plays them without an explicit ticks argument, and
-    # ``async_prepare_playback_item`` refetches UserData, so without this
-    # marker a restarted episode would seek back to a stale Jellyfin
-    # position). The in-memory copy is scoped to the owning player
-    # (``restart_cycle_media_player``) so unrelated playback on another
-    # player never clears it; the durable per-(user, player) copy lives in
-    # the series tracking store and survives an HA restart (B2).
+    # ``restart_series`` cycle, plus the series they belong to. While the
+    # restart queue is the active queue, ``async_play_item`` forces
+    # start-ticks 0 for cycle IDs that have no evidence of genuine
+    # new-cycle progress (queue advancement plays them without an explicit
+    # ticks argument, and ``async_prepare_playback_item`` refetches
+    # UserData, so without this forcing a restarted episode would seek back
+    # to a stale Jellyfin position). The cycle is per (user, series),
+    # independent of the player queue -- changing players or playing
+    # unrelated media never invalidates it; the durable copy lives in the
+    # series tracking store and survives an HA restart (B2).
     restart_cycle_episode_ids: frozenset[str] = frozenset()
-    restart_cycle_media_player: str | None = None
+    restart_cycle_series_id: str | None = None
     # Set by the play/resume playlist wiring (card 3) to the playlist id
     # whose tracks are currently loaded in the queue, so the completion hook
     # can mark a completed track against that playlist. ``None`` means no

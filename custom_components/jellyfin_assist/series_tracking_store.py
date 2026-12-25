@@ -18,7 +18,7 @@ pointer locally, keyed by ``(series, user)``::
         },
         "restart_cycles": {
             "<user_id>": {
-                "<media_player>": {"episode_ids": [...], "updated_at": <epoch float>}
+                "<series_id>": {"episode_ids": [...], "updated_at": <epoch float>}
             }
         },
     }
@@ -36,8 +36,13 @@ hook that touches tracking first can never block the one-time Jellyfin
 history seed (B1).
 
 ``restart_cycles`` persists the BR1 restart-cycle episode ids per
-``(user, media_player)`` so a fresh cycle survives an HA restart and stays
-isolated from playback on other players (B2).
+``(user, series)`` so a fresh cycle survives an HA restart and stays
+independent of the player queue -- changing players or playing unrelated
+media never invalidates it (B2). At play time the cycle ids decide 0:00
+forcing: a cycle episode WITHOUT evidence of genuine new-cycle progress
+(completed in the new cycle, or the resume pointer -- both reset by a
+restart and written only by real playback, BR4) is forced to 0:00, so a
+stale pre-cycle Jellyfin position never leaks into the new cycle.
 
 No Jellyfin API call is made here and no Jellyfin position is touched: this
 is local state only.
@@ -153,22 +158,22 @@ def _normalized_series(raw: Any) -> dict[str, dict[str, Any]]:
 
 
 def _normalized_restart_cycles(raw: Any) -> dict[str, dict[str, frozenset[str]]]:
-    """Return valid ``{user_id: {player: frozenset(episode_ids)}}`` cycles.
+    """Return valid ``{user_id: {series_id: frozenset(episode_ids)}}`` cycles.
 
-    B2: the durable restart-cycle state. Malformed players/entries drop out;
+    B2: the durable restart-cycle state. Malformed series/entries drop out;
     an entry with no usable episode ids is treated as absent.
     """
     cycles: dict[str, dict[str, frozenset[str]]] = {}
     if not isinstance(raw, Mapping):
         return cycles
-    for user_id, players in raw.items():
+    for user_id, series_map in raw.items():
         normalized_user = _text(user_id)
-        if not normalized_user or not isinstance(players, Mapping):
+        if not normalized_user or not isinstance(series_map, Mapping):
             continue
-        per_player: dict[str, frozenset[str]] = {}
-        for player, state in players.items():
-            normalized_player = _text(player)
-            if not normalized_player or not isinstance(state, Mapping):
+        per_series: dict[str, frozenset[str]] = {}
+        for series_id, state in series_map.items():
+            normalized_series = _text(series_id)
+            if not normalized_series or not isinstance(state, Mapping):
                 continue
             episode_ids = state.get("episode_ids")
             if not isinstance(episode_ids, list):
@@ -179,9 +184,9 @@ def _normalized_restart_cycles(raw: Any) -> dict[str, dict[str, frozenset[str]]]
                 if episode_id
             )
             if normalized_ids:
-                per_player[normalized_player] = normalized_ids
-        if per_player:
-            cycles[normalized_user] = per_player
+                per_series[normalized_series] = normalized_ids
+        if per_series:
+            cycles[normalized_user] = per_series
     return cycles
 
 
@@ -380,15 +385,15 @@ class SeriesTrackingStore:
             if users_payload:
                 series_payload[series_id] = users_payload
         cycles_payload: dict[str, dict[str, Any]] = {}
-        for user_id, players in self._restart_cycles.items():
-            per_player_payload: dict[str, Any] = {}
-            for player, episode_ids in players.items():
-                per_player_payload[player] = {
+        for user_id, series_map in self._restart_cycles.items():
+            per_series_payload: dict[str, Any] = {}
+            for series_id, episode_ids in series_map.items():
+                per_series_payload[series_id] = {
                     "episode_ids": sorted(episode_ids),
                     "updated_at": time.time(),
                 }
-            if per_player_payload:
-                cycles_payload[user_id] = per_player_payload
+            if per_series_payload:
+                cycles_payload[user_id] = per_series_payload
         await self._backend.async_save(
             {
                 "schema_version": SERIES_TRACKING_SCHEMA_VERSION,
@@ -398,41 +403,58 @@ class SeriesTrackingStore:
         )
 
     async def set_restart_cycle(
-        self, user_id: str, media_player: str, episode_ids: Any
+        self, user_id: str, series_id: str, episode_ids: Any
     ) -> None:
-        """Persist the BR1 restart-cycle episode ids for ``(user, player)``.
+        """Persist the BR1 restart-cycle episode ids for ``(user, series)``.
 
         An empty ``episode_ids`` clears the entry. The cycle is isolated per
-        user and player so unrelated playback can never clear or leak it
-        (B2). No Jellyfin position is touched.
+        user and series, independent of the player queue, so changing
+        players or playing unrelated media can never clear or leak it (B2).
+        No Jellyfin position is touched.
         """
         normalized_user = _text(user_id)
-        normalized_player = _text(media_player)
-        if not normalized_user or not normalized_player:
-            raise ValueError("User id and media player are required")
+        normalized_series = _text(series_id)
+        if not normalized_user or not normalized_series:
+            raise ValueError("User id and series id are required")
         ids = frozenset(
             episode_id
             for episode_id in (_text(raw) for raw in episode_ids or ())
             if episode_id
         )
         async with self._lock:
-            players = self._restart_cycles.setdefault(normalized_user, {})
+            series_map = self._restart_cycles.setdefault(normalized_user, {})
             if ids:
-                players[normalized_player] = ids
+                series_map[normalized_series] = ids
             else:
-                players.pop(normalized_player, None)
-                if not players:
+                series_map.pop(normalized_series, None)
+                if not series_map:
                     self._restart_cycles.pop(normalized_user, None)
             await self._save()
 
-    def restart_cycle_ids(self, user_id: str, media_player: str) -> frozenset[str]:
-        """Return the persisted restart-cycle ids for ``(user, player)``."""
+    def restart_cycle_ids(self, user_id: str, series_id: str) -> frozenset[str]:
+        """Return the persisted restart-cycle ids for ``(user, series)``."""
         users = self._restart_cycles.get(_text(user_id) or "", {})
-        return users.get(_text(media_player) or "", frozenset())
+        return users.get(_text(series_id) or "", frozenset())
 
-    async def clear_restart_cycle(self, user_id: str, media_player: str) -> None:
-        """Remove the persisted restart cycle for ``(user, player)``."""
-        await self.set_restart_cycle(user_id, media_player, ())
+    def find_restart_cycle_series(self, user_id: str, episode_id: str) -> str | None:
+        """Return the series whose restart cycle for ``user_id`` holds ``episode_id``.
+
+        Queue items do not carry the series id, so the play consumer uses
+        this to locate the cycle an episode belongs to. Jellyfin episode ids
+        are globally unique, so at most one cycle can match.
+        """
+        normalized_episode_id = _text(episode_id)
+        if not normalized_episode_id:
+            return None
+        users = self._restart_cycles.get(_text(user_id) or "", {})
+        for series_id, ids in users.items():
+            if normalized_episode_id in ids:
+                return series_id
+        return None
+
+    async def clear_restart_cycle(self, user_id: str, series_id: str) -> None:
+        """Remove the persisted restart cycle for ``(user, series)``."""
+        await self.set_restart_cycle(user_id, series_id, ())
 
     def completed_ids(self, user_id: str, series_id: str) -> frozenset[str]:
         """Return the completed episode ids for one user/series."""
