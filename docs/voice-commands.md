@@ -26,6 +26,18 @@ Queue the song Fast Car by Tracy Chapman on the kitchen speaker
 
 The `by <artist>` suffix is optional, but it is useful when multiple songs share a title.
 
+### Inserting a Song Next
+
+Insert a specific song at the front of the queue so it plays immediately after the current track:
+
+```text
+Insert the song Dreams in the queue
+Insert the song Take On Me on the kitchen speaker
+Insert the song Fast Car
+```
+
+The former `add the song ... next` phrasing is retired; use `insert` instead.
+
 ### Albums
 
 ```text
@@ -35,6 +47,41 @@ Add the album Kind of Blue by Miles Davis to the living room speaker
 ```
 
 Playing an album expands its Jellyfin tracks into the player queue.
+
+Resume a partially completed album from its first unplayed track:
+
+```text
+Resume the album Discovery by Daft Punk on the office speaker
+Resume the album Kind of Blue by Miles Davis
+```
+
+### Playlists
+
+```text
+Play the playlist Road Trip Mix on the kitchen speaker
+Play the playlist Classic Rock
+Add the playlist Road Trip Mix to the queue
+Add the playlist Road Trip Mix to the kitchen speaker
+Queue the playlist Classic Rock
+```
+
+`Play` starts a new session. `Add`/`queue` appends the playlist's tracks in playlist order (not album track order) without clearing the existing queue. Resume a partially completed playlist from its first unplayed track:
+
+```text
+Resume the playlist Road Trip Mix on the kitchen speaker
+Resume the playlist Classic Rock
+```
+
+### Genres
+
+Play a random set of songs from a named genre:
+
+```text
+Play some jazz music on the kitchen speaker
+Play rock songs
+Play music in the genre ambient
+Play the genre classical
+```
 
 ### Artists
 
@@ -82,6 +129,20 @@ Queue the episode Pine Barrens from The Sopranos on the bedroom TV
 
 Including `from <series>` helps disambiguate episode titles.
 
+### Resuming and restarting a show
+
+JMA tracks per-episode completion for shows. Resume skips watched episodes and starts the first unwatched episode at its saved Jellyfin position; restart begins again from the first episode at 0:00 with a fresh tracking cycle:
+
+```text
+Resume the show Frasier on the bedroom TV
+Continue the series Severance
+Pick up the show Frasier
+Restart the show Frasier on the bedroom TV
+Start over the series Frasier
+```
+
+If every episode is already complete, JMA reports that the series is already complete and starts nothing.
+
 ## Generic media requests
 
 Jellyfin Media Assistant also supports generic forms such as:
@@ -104,6 +165,14 @@ When a title could describe several media types, explicit wording such as `movie
 Queue the movie Gravity on the living room TV
 Add the album Aja by Steely Dan to the office speaker
 Queue season 1 of the show Severance on the den TV
+Queue the playlist Classic Rock
+```
+
+`Insert the song ...` places a single song at the front of the queue so it plays immediately after the current track:
+
+```text
+Insert the song Dreams in the queue
+Insert the song Take On Me on the kitchen speaker
 ```
 
 ## Multiple search matches
@@ -117,6 +186,9 @@ Supported follow-ups include:
 Number 2
 Play number 2
 Select number 2
+Select 2
+Choose 2
+Pick 2
 The 2 one
 ```
 
