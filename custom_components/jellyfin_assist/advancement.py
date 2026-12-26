@@ -1068,6 +1068,41 @@ async def _async_periodic_write_sync_tasks(
         )
 
 
+def _schedule_stop_completion_mark(
+    hass: HomeAssistant,
+    entry: Any,
+    runtime: JellyfinAssistRuntime,
+    *,
+    player: str,
+    session: Any,
+) -> None:
+    """Mark a stopped episode complete when its final time reached the threshold.
+
+    D2 (plan 2026-12-26-jma-stop-completion-and-availability): the stop/discard
+    branches pop the session without completion handling, so a manual stop at
+    >=95% never marks the episode and resume replays it from the beginning.
+    Called before the pop, on the session captured at branch entry (a
+    concurrent new session can never be mis-marked). One
+    ``_async_mark_episode_completion`` call marks the episode and
+    max-advances the resume pointer; it is idempotent and best-effort. This
+    never advances playback: no queue advance, no notification, no
+    ``media_stop`` -- a manual stop must not auto-advance.
+    """
+
+    if not isinstance(session, Mapping):
+        return
+    item_id = session.get("item_id")
+    if not item_id:
+        return
+    if _session_playback_percent(session) < COMPLETION_THRESHOLD_PERCENT:
+        return
+    entry.async_create_background_task(
+        hass,
+        _async_mark_episode_completion(runtime, item_id),
+        f"{DOMAIN} stop completion {player}",
+    )
+
+
 def _build_queue_advancement_handler(
     hass: HomeAssistant,
     entry: Any,
@@ -1118,6 +1153,12 @@ def _build_queue_advancement_handler(
                 ),
                 f"{DOMAIN} play sync {player}",
             )
+            # D2: a stop at/above the completion threshold still marks the
+            # episode complete (and advances the resume pointer) even though
+            # the position write is skipped; playback is never advanced.
+            _schedule_stop_completion_mark(
+                hass, entry, runtime, player=player, session=session
+            )
             runtime.playback_sessions.pop(player, None)
             return
 
@@ -1155,6 +1196,12 @@ def _build_queue_advancement_handler(
                         session=dict(session) if isinstance(session, dict) else {},
                     ),
                     f"{DOMAIN} play sync {player}",
+                )
+                # D2: same stop-completion marking as the off/unavailable
+                # branch; the segment was folded into the accumulator when
+                # playback left the playing state (e.g. playing->paused).
+                _schedule_stop_completion_mark(
+                    hass, entry, runtime, player=player, session=session
                 )
                 runtime.playback_sessions.pop(player, None)
             return

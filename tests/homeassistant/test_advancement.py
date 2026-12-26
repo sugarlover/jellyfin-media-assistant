@@ -1298,6 +1298,265 @@ def test_completing_idle_does_not_double_write(tmp_path: Path) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# D2 (stop-completion plan 2026-12-26): a manual stop/discard at >= 95%
+# marks the episode complete and advances the resume pointer -- without
+# advancing playback (no queue advance, no play_media, no notification).
+# ---------------------------------------------------------------------------
+
+_SERIES_EPISODE = {
+    "Id": "abc123",
+    "Type": "Episode",
+    "SeriesId": "series456",
+    "ParentIndexNumber": 1,
+    "IndexNumber": 3,
+}
+
+
+def _series_store():
+    class _FakeBackend:
+        def __init__(self) -> None:
+            self.data: dict[str, Any] = {}
+
+        async def async_load(self) -> dict[str, Any] | None:
+            return self.data
+
+        async def async_save(self, data: Mapping[str, Any]) -> None:
+            self.data = dict(data)
+
+    from custom_components.jellyfin_assist.series_tracking_store import (
+        SeriesTrackingStore,
+    )
+
+    backend = _FakeBackend()
+    store = SeriesTrackingStore(backend, storage_key="jma.se...test")
+    return backend, store
+
+
+def _series_client(item: dict[str, Any]):
+    class _Client:
+        def __init__(self) -> None:
+            self.post_calls: list[dict[str, Any]] = []
+
+        async def async_get_item(self, user_id: str, item_id: str) -> dict[str, Any]:
+            if item_id == "abc123":
+                return dict(item)
+            raise AssertionError(f"unexpected item lookup: {item_id}")
+
+        async def async_post_playing_items(self, **kwargs: Any) -> None:
+            self.post_calls.append(kwargs)
+
+    return _Client()
+
+
+def _runtime_with_series(store: Any, client: Any, *, queue_client: Any) -> Any:
+    rt = runtime(queue_client)
+    rt.user_id = "user123"
+    rt.series_tracking_store = store
+    rt.client = client
+    return rt
+
+
+class _StopForbiddenQueueClient:
+    """Queue client that fails loudly if a stop branch touches it."""
+
+    async def async_get(self, player: str) -> dict[str, Any]:
+        raise AssertionError("stop branch must not read the queue")
+
+    async def async_next(self, player: str) -> dict[str, Any]:
+        raise AssertionError("stop branch must not advance the queue")
+
+
+def _forbid_play_item(*args: Any, **kwargs: Any) -> Any:
+    raise AssertionError("stop branch must not start playback")
+
+
+def _stop_states(old: str, new: str, *, new_at: datetime) -> tuple[Any, Any]:
+    old_state = SimpleNamespace(
+        entity_id="media_player.example",
+        state=old,
+        last_changed=datetime(2026, 8, 8, 12, 0, tzinfo=timezone.utc),
+        attributes={},
+    )
+    new_state = SimpleNamespace(
+        entity_id="media_player.example",
+        state=new,
+        last_changed=new_at,
+        attributes={},
+    )
+    return old_state, new_state
+
+
+def test_stop_off_at_threshold_marks_episode_complete(tmp_path: Path, monkeypatch: Any) -> None:
+    """D2: playing->off at 97% marks the episode complete and advances the
+    resume pointer; playback is never advanced and the session is discarded."""
+
+    monkeypatch.setattr(
+        "custom_components.jellyfin_assist.advancement.async_play_item",
+        _forbid_play_item,
+    )
+    _backend, store = _series_store()
+    client = _series_client(_SERIES_EPISODE)
+    rt = _runtime_with_series(store, client, queue_client=_StopForbiddenQueueClient())
+    rt.playback_sessions["media_player.example"] = _session(
+        duration_seconds=100.0,
+        accumulated_playing_seconds=30.0,
+    )
+    hass = FakeHass(tmp_path)
+    entry = SpyBackgroundEntry("entry", {})
+
+    async_setup_queue_advancement(hass, entry, rt)
+
+    # The 67s transition delta folds in: 30 + 67 = 97s = 97% of 100s.
+    old_state, new_state = _stop_states(
+        "playing", "off", new_at=datetime(2026, 8, 8, 12, 1, 7, tzinfo=timezone.utc)
+    )
+
+    _drive_state_change(hass, old_state, new_state)
+
+    # Session discarded on off, exactly as before.
+    assert "media_player.example" not in rt.playback_sessions
+
+    _drive_background_tasks(entry)
+
+    assert store.completed_ids("user123", "series456") == frozenset({"abc123"})
+    assert store.pointer("user123", "series456") == "abc123"
+    # No auto-advance: no queue read/advance (forbidden client), no play_media
+    # (forbidden monkeypatch), no notification, and the >=95% position write
+    # stays skipped as before.
+    assert client.post_calls == []
+    assert hass.services.calls == []
+
+
+def test_stop_idle_after_pause_at_threshold_marks_episode_complete(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """D2: paused->idle at 96% marks the episode complete (the segment was
+    folded at playing->paused); playback is never advanced."""
+
+    monkeypatch.setattr(
+        "custom_components.jellyfin_assist.advancement.async_play_item",
+        _forbid_play_item,
+    )
+    _backend, store = _series_store()
+    client = _series_client(_SERIES_EPISODE)
+    rt = _runtime_with_series(store, client, queue_client=_StopForbiddenQueueClient())
+    rt.playback_sessions["media_player.example"] = _session(
+        duration_seconds=100.0,
+        accumulated_playing_seconds=96.0,
+    )
+    hass = FakeHass(tmp_path)
+    entry = SpyBackgroundEntry("entry", {})
+
+    async_setup_queue_advancement(hass, entry, rt)
+
+    old_state, new_state = _stop_states(
+        "paused", "idle", new_at=datetime(2026, 8, 8, 12, 0, 30, tzinfo=timezone.utc)
+    )
+
+    _drive_state_change(hass, old_state, new_state)
+
+    assert "media_player.example" not in rt.playback_sessions
+
+    _drive_background_tasks(entry)
+
+    assert store.completed_ids("user123", "series456") == frozenset({"abc123"})
+    assert store.pointer("user123", "series456") == "abc123"
+    assert client.post_calls == []
+    assert hass.services.calls == []
+
+
+def test_stop_off_below_threshold_does_not_mark_episode(tmp_path: Path, monkeypatch: Any) -> None:
+    """D2: a stop at 90% (below the threshold) marks nothing; the position
+    write and its pointer advance stay exactly as before."""
+
+    monkeypatch.setattr(
+        "custom_components.jellyfin_assist.advancement.async_play_item",
+        _forbid_play_item,
+    )
+    _backend, store = _series_store()
+    client = _series_client(_SERIES_EPISODE)
+    rt = _runtime_with_series(store, client, queue_client=_StopForbiddenQueueClient())
+    rt.playback_sessions["media_player.example"] = _session(
+        duration_seconds=100.0,
+        accumulated_playing_seconds=30.0,
+    )
+    hass = FakeHass(tmp_path)
+    entry = SpyBackgroundEntry("entry", {})
+
+    async_setup_queue_advancement(hass, entry, rt)
+
+    # The 60s transition delta folds in: 30 + 60 = 90s = 90% of 100s.
+    old_state, new_state = _stop_states(
+        "playing", "off", new_at=datetime(2026, 8, 8, 12, 1, 0, tzinfo=timezone.utc)
+    )
+
+    _drive_state_change(hass, old_state, new_state)
+
+    assert "media_player.example" not in rt.playback_sessions
+
+    _drive_background_tasks(entry)
+
+    # Below threshold: no completion marking and no stop-completion task.
+    assert store.completed_ids("user123", "series456") == frozenset()
+    assert not any(
+        "stop completion" in name for name, _coro in entry.background_tasks
+    )
+    # The existing position write (90s) is unchanged...
+    assert [call["position_ticks"] for call in client.post_calls] == [
+        90 * 10_000_000
+    ]
+    # ...and the existing write-path pointer advance still applies.
+    assert store.pointer("user123", "series456") == "abc123"
+    assert hass.services.calls == []
+
+
+def test_repeat_stop_transition_keeps_store_unchanged(tmp_path: Path, monkeypatch: Any) -> None:
+    """D2: repeating the stop transition is idempotent -- the completion set
+    is a set-add and the pointer only max-advances."""
+
+    monkeypatch.setattr(
+        "custom_components.jellyfin_assist.advancement.async_play_item",
+        _forbid_play_item,
+    )
+    _backend, store = _series_store()
+    client = _series_client(_SERIES_EPISODE)
+    rt = _runtime_with_series(store, client, queue_client=_StopForbiddenQueueClient())
+    rt.playback_sessions["media_player.example"] = _session(
+        duration_seconds=100.0,
+        accumulated_playing_seconds=30.0,
+    )
+    hass = FakeHass(tmp_path)
+    entry = SpyBackgroundEntry("entry", {})
+
+    async_setup_queue_advancement(hass, entry, rt)
+
+    old_state, new_state = _stop_states(
+        "playing", "off", new_at=datetime(2026, 8, 8, 12, 1, 7, tzinfo=timezone.utc)
+    )
+
+    _drive_state_change(hass, old_state, new_state)
+    _drive_background_tasks(entry)
+
+    completed_after_first = store.completed_ids("user123", "series456")
+    pointer_after_first = store.pointer("user123", "series456")
+    assert completed_after_first == frozenset({"abc123"})
+    assert pointer_after_first == "abc123"
+
+    # Repeat the identical stop transition on a fresh equivalent session.
+    scheduled_before = len(entry.background_tasks)
+    rt.playback_sessions["media_player.example"] = _session(
+        duration_seconds=100.0,
+        accumulated_playing_seconds=30.0,
+    )
+    _drive_state_change(hass, old_state, new_state)
+    for _name, coro in entry.background_tasks[scheduled_before:]:
+        run(coro)
+
+    assert store.completed_ids("user123", "series456") == completed_after_first
+    assert store.pointer("user123", "series456") == pointer_after_first
+
+
 def _album_store():
     class _FakeBackend:
         def __init__(self) -> None:
