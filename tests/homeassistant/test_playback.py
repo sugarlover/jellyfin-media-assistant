@@ -1203,7 +1203,47 @@ def test_play_item_surfaces_failure_without_playing_speech(
     )
 
     assert result["success"] is False
-    assert result["status"] == "playback_failed"
+    assert result["status"] == "playback_target_unavailable"
     assert not str(result.get("message", "")).startswith("Playing")
+    assert runtime.playback_sessions == {}
+    assert hass.services.calls == []
+
+
+def test_play_item_unavailable_target_surfaces_reason(
+    monkeypatch: Any,
+) -> None:
+    """Review correction: an unavailable target surfaces the reason in the
+    user-facing message (player + unavailable) with a distinct status;
+    speak/display follow the success-path contract."""
+    from custom_components.jellyfin_assist import media_actions
+
+    client = FakePlaybackClient(
+        {"Id": "movie-1", "Name": "Movie", "Type": "Movie"}
+    )
+    runtime = runtime_for(client)
+    runtime.series_tracking_store = None  # B2 override reads this attribute
+    hass = FakePlaybackHass(_player_state("unavailable"))
+
+    result = run(
+        media_actions.async_play_item(
+            hass,
+            runtime,
+            item={
+                "id": "movie-1",
+                "name": "Movie",
+                "type": "Movie",
+                "year": 2026,
+            },
+            media_player="media_player.example",
+        )
+    )
+
+    assert result["success"] is False
+    assert result["status"] == "playback_target_unavailable"
+    assert "unavailable" in result["message"]
+    assert "media_player.example" in result["message"]
+    assert result["speak"] == result["message"]
+    assert result["display"] == result["message"]
+    assert not str(result["message"]).startswith("Playing")
     assert runtime.playback_sessions == {}
     assert hass.services.calls == []

@@ -98,7 +98,10 @@ def _estimate_playback_percent(old_state: Any, new_state: Any) -> float:
         ),
         duration,
     )
-    return round(estimated_position / duration * 100, 2)
+    # Review correction: finite, unrounded ratio -- the completion gate at
+    # 95% must never consume a value rounded up across the threshold.
+    percent = estimated_position / duration * 100
+    return percent if math.isfinite(percent) else 0.0
 
 
 def _extract_jellyfin_id(content_id: Any) -> str:
@@ -173,7 +176,10 @@ def _session_playback_percent(
         return 0.0
 
     played = min(max(accumulated, 0.0), duration)
-    return round(played / duration * 100, 2)
+    # Review correction: finite, unrounded ratio (same guarantee as
+    # ``_estimate_playback_percent``) for the stop-completion gate.
+    percent = played / duration * 100
+    return percent if math.isfinite(percent) else 0.0
 
 
 async def _async_notify_failure(
@@ -273,6 +279,8 @@ def _episode_order(item: Any) -> tuple[float, ...] | None:
 async def _async_mark_episode_completion(
     runtime: Any,
     completed_item_id: str,
+    *,
+    player: str = "",
 ) -> None:
     """Mark a completed episode in the series tracking store (if applicable).
 
@@ -319,6 +327,14 @@ async def _async_mark_episode_completion(
             series_id,
             completed_item_id,
             order=_episode_order(item_response),
+        )
+        # Review correction: successful completions (including stop
+        # completions) were previously silent; failures were the only log.
+        _LOGGER.debug(
+            "Series tracking: marked episode %s complete in series %s; player %s",
+            completed_item_id,
+            series_id,
+            player or "unknown",
         )
     except Exception:
         _LOGGER.debug(
@@ -821,7 +837,7 @@ async def _async_process_completion(
     # (rule §2.1a). Gated on ``completion_confirmed`` upstream; the hook
     # itself gates on item Type ``Episode`` + ``SeriesId`` and is
     # best-effort, so music/native-queue paths are untouched.
-    await _async_mark_episode_completion(runtime, current_id)
+    await _async_mark_episode_completion(runtime, current_id, player=player)
 
     # Album completion check: the detector marks nothing and calls no
     # service; it only reports whether the album is complete (and, under
@@ -1098,7 +1114,7 @@ def _schedule_stop_completion_mark(
         return
     entry.async_create_background_task(
         hass,
-        _async_mark_episode_completion(runtime, item_id),
+        _async_mark_episode_completion(runtime, item_id, player=player),
         f"{DOMAIN} stop completion {player}",
     )
 

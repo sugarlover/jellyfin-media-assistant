@@ -7,7 +7,7 @@ from typing import Any
 
 from .configuration import require_playback_target
 from .item_lookup import async_get_native_item
-from .playback import async_play_on_chromecast
+from .playback import PlaybackTargetUnavailableError, async_play_on_chromecast
 from .queue_store import QueueStoreError
 from .runtime import JellyfinAssistRuntime
 
@@ -168,6 +168,25 @@ async def async_play_item(
             item_id=item_id,
             start_position_ticks=start_position_ticks,
         )
+    except PlaybackTargetUnavailableError as err:
+        # Review correction: surface the reason (player + unavailable) in the
+        # user-facing response instead of hiding it behind the generic
+        # playback_failed message; speak/display follow the success contract.
+        player_name = _player_name(hass, media_player)
+        message = (
+            f"I found {title}, but {player_name} is unavailable, "
+            "so playback failed."
+        )
+        return {
+            "success": False,
+            "status": "playback_target_unavailable",
+            "message": message,
+            "speak": message,
+            "display": message,
+            "item": dict(item),
+            "media_player": media_player,
+            "error": str(err),
+        }
     except Exception as err:
         return {
             "success": False,
