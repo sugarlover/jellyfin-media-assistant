@@ -155,7 +155,9 @@ def test_url_and_session_share_effective_resume_offset(monkeypatch: Any, overrid
         "UserData": {"PlaybackPositionTicks": 3_600_000_000},
     })
     rt = runtime_for(client)
-    hass = FakePlaybackHass(None)
+    # D1: the guard rejects None/unavailable/unknown pre-dispatch; this
+    # test is about the resume offset, so a legitimate idle state is used.
+    hass = FakePlaybackHass(state("idle", datetime.now(timezone.utc)))
     monkeypatch.setattr(ChromecastPlaybackStrategy, "discover_chromecast_model", lambda hass, player: ("Unknown", False))
     result = asyncio.run(async_play_on_chromecast(hass, rt, target_entity_id=PLAYER, item_id=ITEM, start_position_ticks=override))
     # D1: the resume offset travels as extra.current_time (seconds) on the
@@ -174,7 +176,9 @@ def test_url_and_session_share_effective_resume_offset(monkeypatch: Any, overrid
 def test_playing_state_arrives_during_service_call(monkeypatch: Any) -> None:
     client = FakePlaybackClient({"Id": ITEM, "Type": "Episode", "RunTimeTicks": 27_000_000_000})
     rt = runtime_for(client)
-    hass = FakePlaybackHass(None)
+    # D1: pre-dispatch state must be legitimate; the ``playing`` state
+    # arriving mid-dispatch is what this test exercises.
+    hass = FakePlaybackHass(state("off", datetime.now(timezone.utc)))
     monkeypatch.setattr(ChromecastPlaybackStrategy, "discover_chromecast_model", lambda hass, player: ("Unknown", False))
     observed = []
     async def play(*args: Any, **kwargs: Any) -> None:

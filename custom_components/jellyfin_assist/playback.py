@@ -29,6 +29,33 @@ class NoNextUpEpisodeError(ChromecastPlaybackError):
     """Raised when a Series/Season has no Jellyfin Next Up episode."""
 
 
+class PlaybackTargetUnavailableError(ChromecastPlaybackError):
+    """Raised when the target media player cannot accept playback.
+
+    A missing entity or one reporting ``unavailable``/``unknown`` cannot
+    play; dispatching anyway would report a false success and initialize
+    a tracking session against a dead player. ``off`` is deliberately
+    NOT in this set: a single ``play_media`` call wakes an idle Cast.
+    """
+
+
+# States that mean the entity cannot accept playback right now. ``off``
+# and ``idle`` are legitimate: play_media wakes an idle/off Cast.
+_UNAVAILABLE_PLAYER_STATES = frozenset({"unavailable", "unknown"})
+
+
+def _player_state_is_unavailable(state: Any) -> bool:
+    """True when a HA state object blocks playback dispatch.
+
+    ``None`` (entity missing from the state machine) counts as
+    unavailable. Everything else — including ``off`` and ``idle`` — is
+    accepted; only ``unavailable`` and ``unknown`` block.
+    """
+    if state is None:
+        return True
+    return getattr(state, "state", None) in _UNAVAILABLE_PLAYER_STATES
+
+
 @dataclass(frozen=True, slots=True)
 class PreparedPlaybackItem:
     """One concrete Jellyfin item ready for Chromecast strategy selection."""
@@ -214,6 +241,20 @@ async def async_play_on_chromecast(
     if not normalized_item_id:
         raise ValueError("Jellyfin item ID is required")
 
+    # D1: fail fast when the target cannot accept playback. Checking
+    # before the Jellyfin fetch avoids wasting a round trip on a dead
+    # player; ``off`` is legitimate (play_media wakes an idle Cast).
+    pre_dispatch_state = (
+        hass.states.get(normalized_target)
+        if getattr(hass, "states", None)
+        else None
+    )
+    if _player_state_is_unavailable(pre_dispatch_state):
+        raise PlaybackTargetUnavailableError(
+            f"Playback target {normalized_target} is unavailable in "
+            "Home Assistant."
+        )
+
     prepared = await async_prepare_playback_item(
         runtime,
         normalized_item_id,
@@ -287,6 +328,17 @@ async def async_play_on_chromecast(
         else None
     )
 
+    # D1: post-dispatch race re-check. The entity may have gone missing
+    # or unavailable between the pre-check and the service call returning.
+    # Treat it as a dispatch failure: skip session initialization and
+    # raise; media_actions.async_play_item's existing except converts this
+    # to success=False (no new response contract).
+    if _player_state_is_unavailable(current_state):
+        raise PlaybackTargetUnavailableError(
+            f"Playback target {normalized_target} became unavailable "
+            "during dispatch."
+        )
+
     playing_started_at = None
     if getattr(current_state, "state", None) == "playing":
         state_started_at = getattr(current_state, "last_changed", None)
@@ -340,6 +392,7 @@ def playback_mode(playback_info: Mapping[str, str]) -> str:
 __all__ = [
     "ChromecastPlaybackError",
     "NoNextUpEpisodeError",
+    "PlaybackTargetUnavailableError",
     "PreparedPlaybackItem",
     "async_prepare_playback_item",
     "async_play_on_chromecast",

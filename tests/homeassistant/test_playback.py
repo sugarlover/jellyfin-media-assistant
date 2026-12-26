@@ -994,3 +994,216 @@ def test_audio_play_seeds_accumulated_with_resume_offset(
     assert session["start_position_ticks"] == ticks
     assert session["accumulated_playing_seconds"] == 120.0
     assert result["success"] is True
+
+
+def _player_state(value: str) -> Any:
+    """A HA state object for the example player with the given state."""
+    return SimpleNamespace(
+        entity_id="media_player.example",
+        state=value,
+        attributes={},
+    )
+
+
+def test_unavailable_target_fails_before_dispatch(monkeypatch: Any) -> None:
+    """D1: an unavailable target must fail before any play_media dispatch,
+    before the Jellyfin fetch, and without a tracking session."""
+    from custom_components.jellyfin_assist.playback import (
+        PlaybackTargetUnavailableError,
+    )
+
+    client = FakePlaybackClient(
+        {"Id": "movie-1", "Name": "Movie", "Type": "Movie"}
+    )
+    runtime = runtime_for(client)
+    hass = FakePlaybackHass(_player_state("unavailable"))
+
+    with pytest.raises(PlaybackTargetUnavailableError):
+        run(
+            async_play_on_chromecast(
+                hass,
+                runtime,
+                target_entity_id="media_player.example",
+                item_id="movie-1",
+            )
+        )
+
+    assert hass.services.calls == []
+    assert runtime.playback_sessions == {}
+    assert client.calls == []  # fail fast: no wasted Jellyfin fetch
+
+
+def test_missing_target_entity_fails_before_dispatch(monkeypatch: Any) -> None:
+    """D1: a missing entity (hass.states.get -> None) must fail the same
+    way as an unavailable one: no dispatch, no Jellyfin fetch, no session."""
+    from custom_components.jellyfin_assist.playback import (
+        PlaybackTargetUnavailableError,
+    )
+
+    client = FakePlaybackClient(
+        {"Id": "movie-1", "Name": "Movie", "Type": "Movie"}
+    )
+    runtime = runtime_for(client)
+    hass = FakePlaybackHass(None)
+
+    with pytest.raises(PlaybackTargetUnavailableError):
+        run(
+            async_play_on_chromecast(
+                hass,
+                runtime,
+                target_entity_id="media_player.example",
+                item_id="movie-1",
+            )
+        )
+
+    assert hass.services.calls == []
+    assert runtime.playback_sessions == {}
+    assert client.calls == []
+
+
+def test_off_target_is_legitimate_wake(monkeypatch: Any) -> None:
+    """D1: ``off`` is NOT unavailable. A single play_media call wakes an
+    idle Cast, so dispatch must proceed and a tracking session must
+    initialize."""
+    client = FakePlaybackClient(
+        {"Id": "movie-1", "Name": "Movie", "Type": "Movie"}
+    )
+    runtime = runtime_for(client)
+
+    monkeypatch.setattr(
+        "custom_components.jellyfin_assist.playback."
+        "ChromecastPlaybackStrategy.discover_chromecast_model",
+        lambda hass, target: ("Home Assistant Voice", False),
+    )
+    monkeypatch.setattr(
+        "custom_components.jellyfin_assist.playback.build_play_media_data",
+        lambda runtime_arg, target, prepared_arg, model, **_kwargs: (
+            {
+                "entity_id": target,
+                "media_content_id": (
+                    "http://jellyfin.local:8096/Videos/movie-1/stream"
+                ),
+                "media_content_type": "video/mp4",
+            },
+            {
+                "media_url": (
+                    "http://jellyfin.local:8096/Videos/movie-1/stream"
+                ),
+                "content_type": "video/mp4",
+            },
+        ),
+    )
+
+    hass = FakePlaybackHass(_player_state("off"))
+
+    result = run(
+        async_play_on_chromecast(
+            hass,
+            runtime,
+            target_entity_id="media_player.example",
+            item_id="movie-1",
+        )
+    )
+
+    assert result["success"] is True
+    assert len(hass.services.calls) == 1
+    assert hass.services.calls[0][:2] == ("media_player", "play_media")
+    assert "media_player.example" in runtime.playback_sessions
+
+
+def test_target_goes_unavailable_during_dispatch_fails(monkeypatch: Any) -> None:
+    """D1: if the entity goes unavailable between the pre-check and the
+    post-dispatch read, the dispatch is treated as failed: no session and
+    no false success."""
+    from custom_components.jellyfin_assist.playback import (
+        PlaybackTargetUnavailableError,
+    )
+
+    client = FakePlaybackClient(
+        {"Id": "movie-1", "Name": "Movie", "Type": "Movie"}
+    )
+    runtime = runtime_for(client)
+
+    monkeypatch.setattr(
+        "custom_components.jellyfin_assist.playback."
+        "ChromecastPlaybackStrategy.discover_chromecast_model",
+        lambda hass, target: ("Home Assistant Voice", False),
+    )
+    monkeypatch.setattr(
+        "custom_components.jellyfin_assist.playback.build_play_media_data",
+        lambda runtime_arg, target, prepared_arg, model, **_kwargs: (
+            {
+                "entity_id": target,
+                "media_content_id": (
+                    "http://jellyfin.local:8096/Videos/movie-1/stream"
+                ),
+                "media_content_type": "video/mp4",
+            },
+            {
+                "media_url": (
+                    "http://jellyfin.local:8096/Videos/movie-1/stream"
+                ),
+                "content_type": "video/mp4",
+            },
+        ),
+    )
+
+    # Pre-check sees a legitimate ``off`` state and passes; the entity
+    # goes unavailable while dispatch is in flight.
+    hass = FakePlaybackHass(_player_state("off"))
+    dispatched: list[Any] = []
+
+    async def play(*args: Any, **kwargs: Any) -> None:
+        dispatched.append(args)
+        hass.states.state = _player_state("unavailable")
+
+    hass.services.async_call = play
+
+    with pytest.raises(PlaybackTargetUnavailableError):
+        run(
+            async_play_on_chromecast(
+                hass,
+                runtime,
+                target_entity_id="media_player.example",
+                item_id="movie-1",
+            )
+        )
+
+    assert dispatched  # dispatch was reached
+    assert runtime.playback_sessions == {}  # no session on failure
+
+
+def test_play_item_surfaces_failure_without_playing_speech(
+    monkeypatch: Any,
+) -> None:
+    """D1 orchestration-level: the shared play funnel reports success=False
+    for an unavailable target — no false "Playing ..." speech and no
+    tracking session."""
+    from custom_components.jellyfin_assist import media_actions
+
+    client = FakePlaybackClient(
+        {"Id": "movie-1", "Name": "Movie", "Type": "Movie"}
+    )
+    runtime = runtime_for(client)
+    runtime.series_tracking_store = None  # B2 override reads this attribute
+    hass = FakePlaybackHass(_player_state("unavailable"))
+
+    result = run(
+        media_actions.async_play_item(
+            hass,
+            runtime,
+            item={
+                "id": "movie-1",
+                "name": "Movie",
+                "type": "Movie",
+                "year": 2026,
+            },
+            media_player="media_player.example",
+        )
+    )
+
+    assert result["success"] is False
+    assert result["status"] == "playback_failed"
+    assert not str(result.get("message", "")).startswith("Playing")
+    assert runtime.playback_sessions == {}
+    assert hass.services.calls == []
