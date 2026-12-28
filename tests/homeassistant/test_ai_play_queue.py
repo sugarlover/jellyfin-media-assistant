@@ -61,6 +61,12 @@ from .ha_stubs import (
 
 install_homeassistant_stubs()
 
+# Imported after the stubs are installed (advancement imports homeassistant).
+from custom_components.jellyfin_assist.advancement import (  # noqa: E402
+    _async_handle_album_completion,
+    _async_mark_album_completion,
+)
+
 
 def run(coro: Any) -> Any:
     return asyncio.run(coro)
@@ -1716,3 +1722,907 @@ def test_play_tool_mixed_leaf_and_container_preserves_input_order(
     assert payload["actual"] == 3
     assert _queued_item_ids(queue_client) == ["ep-1-1", "ep-1-2", "movie-1"]
     assert played[0]["id"] == "ep-1-1"
+
+
+# ---------------------------------------------------------------------------
+# MusicAlbum/MusicArtist container expansion (Defect A fix: containers are
+# expanded into ordered Audio plans through the native voice-path helpers,
+# D1-D3; an unexpanded container must never reach the queue, D4)
+# ---------------------------------------------------------------------------
+
+
+def _album_native(
+    album_id: str = "album-1",
+    name: str = "Weathered",
+    artist: str = "Creed",
+) -> dict[str, Any]:
+    return {
+        "Id": album_id,
+        "Name": name,
+        "Type": "MusicAlbum",
+        "AlbumArtist": artist,
+        "Artists": [artist],
+    }
+
+
+def _track_row(
+    track_id: str,
+    name: str,
+    *,
+    album_id: str = "album-1",
+    album: str = "Weathered",
+    artist: str = "Creed",
+    disc: int = 1,
+    track: int = 1,
+    year: int = 2001,
+) -> dict[str, Any]:
+    return {
+        "Id": track_id,
+        "Name": name,
+        "Type": "Audio",
+        "AlbumId": album_id,
+        "Album": album,
+        "AlbumArtist": artist,
+        "Artists": [artist],
+        "ParentIndexNumber": disc,
+        "IndexNumber": track,
+        "ProductionYear": year,
+    }
+
+
+class AlbumTracksItemClient(FakeItemClient):
+    """``FakeItemClient`` serving ``get_album_tracks`` rows per ``parent_id``."""
+
+    def __init__(
+        self,
+        items: dict[str, dict[str, Any]],
+        *,
+        tracks_by_album: dict[str, list[dict[str, Any]]],
+    ) -> None:
+        super().__init__(items)
+        self.tracks_by_album = {
+            album_id: [dict(row) for row in rows]
+            for album_id, rows in tracks_by_album.items()
+        }
+
+    async def async_get_items(self, user_id: str, **kwargs: Any) -> dict[str, Any]:
+        self.search_calls.append(dict(kwargs))
+        return {
+            "Items": [
+                dict(row)
+                for row in self.tracks_by_album.get(
+                    str(kwargs.get("parent_id", "")), []
+                )
+            ]
+        }
+
+
+def test_play_tool_expands_album_container_into_ordered_track_plan(
+    tmp_path, monkeypatch
+) -> None:
+    tracks = [
+        _track_row("track-1", "Across the Sea", track=1),
+        _track_row("track-2", "Weathered and Blue", track=2),
+    ]
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=({"Id": "album-1", "Name": "Weathered", "Type": "MusicAlbum"},),
+        queue_client=queue_client,
+        item_client=AlbumTracksItemClient(
+            {"album-1": _album_native()}, tracks_by_album={"album-1": tracks}
+        ),
+    )
+    spy_prepare(monkeypatch)
+    played = spy_play(monkeypatch)
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["album-1"]},
+    )
+
+    assert payload["valid"] is True
+    assert payload["actual"] == 2
+    # The container itself is never queued; its expanded track plan is.
+    assert _queued_item_ids(queue_client) == ["track-1", "track-2"]
+    assert [item["id"] for item in payload["items"]] == ["track-1", "track-2"]
+    assert played[0]["id"] == "track-1"
+    album_calls = _service_calls(hass, "get_album_tracks")
+    assert album_calls
+    assert album_calls[0]["data"]["album_id"] == "album-1"
+
+
+def test_play_tool_expands_two_albums_preserving_input_order(
+    tmp_path, monkeypatch
+) -> None:
+    album_a_tracks = [
+        _track_row("a-track-1", "A1", track=1),
+        _track_row("a-track-2", "A2", track=2),
+    ]
+    album_b_tracks = [
+        _track_row(
+            "b-track-1", "B1", album_id="album-2", album="Other", artist="Various"
+        ),
+    ]
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=(
+            {"Id": "album-1", "Name": "Weathered", "Type": "MusicAlbum"},
+            {"Id": "album-2", "Name": "Other", "Type": "MusicAlbum"},
+        ),
+        queue_client=queue_client,
+        item_client=AlbumTracksItemClient(
+            {
+                "album-1": _album_native(),
+                "album-2": _album_native("album-2", "Other", "Various"),
+            },
+            tracks_by_album={"album-1": album_a_tracks, "album-2": album_b_tracks},
+        ),
+    )
+    spy_prepare(monkeypatch)
+    spy_play(monkeypatch)
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["album-2", "album-1"]},
+    )
+
+    assert payload["valid"] is True
+    assert payload["actual"] == 3
+    assert _queued_item_ids(queue_client) == ["b-track-1", "a-track-1", "a-track-2"]
+
+
+def test_play_tool_mixed_album_and_leaf_preserves_input_order(
+    tmp_path, monkeypatch
+) -> None:
+    tracks = [
+        _track_row("track-1", "T1", track=1),
+        _track_row("track-2", "T2", track=2),
+    ]
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=(
+            {"Id": "movie-1", "Name": "Movie", "Type": "Movie"},
+            {"Id": "album-1", "Name": "Weathered", "Type": "MusicAlbum"},
+        ),
+        queue_client=queue_client,
+        item_client=AlbumTracksItemClient(
+            {
+                "movie-1": {"Id": "movie-1", "Name": "Movie", "Type": "Movie"},
+                "album-1": _album_native(),
+            },
+            tracks_by_album={"album-1": tracks},
+        ),
+    )
+    spy_prepare(monkeypatch)
+    played = spy_play(monkeypatch)
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["movie-1", "album-1"]},
+    )
+
+    assert payload["valid"] is True
+    assert payload["actual"] == 3
+    assert _queued_item_ids(queue_client) == ["movie-1", "track-1", "track-2"]
+    assert played[0]["id"] == "movie-1"
+
+
+def test_play_tool_expands_album_in_queue_mode_and_resets_progress(
+    tmp_path, monkeypatch
+) -> None:
+    tracks = [
+        _track_row("track-1", "T1", track=1),
+        _track_row("track-2", "T2", track=2),
+    ]
+    queue_client = FakeQueueClient()
+    hass, runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=({"Id": "album-1", "Name": "Weathered", "Type": "MusicAlbum"},),
+        queue_client=queue_client,
+        item_client=AlbumTracksItemClient(
+            {"album-1": _album_native()}, tracks_by_album={"album-1": tracks}
+        ),
+    )
+    # Seed prior album progress: expanding a MusicAlbum must reset it (C1).
+    run(runtime.album_tracking_store.mark_complete("USER-1", "album-1", "track-1"))
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["album-1"], "mode": "queue"},
+    )
+
+    assert payload["valid"] is True
+    assert payload["status"] == "added"
+    assert payload["play"] is False
+    assert payload["actual"] == 2
+    assert _queued_item_ids(queue_client) == ["track-1", "track-2"]
+    assert (
+        runtime.album_tracking_store.completed_ids("USER-1", "album-1") == frozenset()
+    )
+
+
+class FailingAlbumTracksClient(AlbumTracksItemClient):
+    """Album client whose track query raises for the listed album ids."""
+
+    def __init__(
+        self,
+        items: dict[str, dict[str, Any]],
+        *,
+        tracks_by_album: dict[str, list[dict[str, Any]]],
+        fail_album_ids: frozenset[str],
+    ) -> None:
+        super().__init__(items, tracks_by_album=tracks_by_album)
+        self.fail_album_ids = fail_album_ids
+
+    async def async_get_items(self, user_id: str, **kwargs: Any) -> dict[str, Any]:
+        parent_id = str(kwargs.get("parent_id", ""))
+        if parent_id in self.fail_album_ids:
+            raise ValueError("backend down")
+        return await super().async_get_items(user_id, **kwargs)
+
+
+def test_play_tool_album_lookup_failure_is_pinned_and_never_touches_queue(
+    tmp_path, monkeypatch
+) -> None:
+    # T1.e: transport failure -> album_lookup_failed, actual=0, zero queue calls.
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=({"Id": "album-1", "Name": "Weathered", "Type": "MusicAlbum"},),
+        queue_client=queue_client,
+        item_client=FailingAlbumTracksClient(
+            {"album-1": _album_native()},
+            tracks_by_album={"album-1": [_track_row("track-1", "T1")]},
+            fail_album_ids=frozenset({"album-1"}),
+        ),
+    )
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["album-1"]},
+    )
+
+    assert payload["valid"] is False
+    assert payload["play"] is False
+    assert payload["status"] == "album_lookup_failed"
+    assert payload["actual"] == 0
+    assert _queued_item_ids(queue_client) == []
+
+
+def test_play_tool_empty_album_is_pinned_and_never_touches_queue(
+    tmp_path, monkeypatch
+) -> None:
+    # T1.f: 200 with no items -> album_empty, actual=0, zero queue calls.
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=({"Id": "album-1", "Name": "Weathered", "Type": "MusicAlbum"},),
+        queue_client=queue_client,
+        item_client=AlbumTracksItemClient(
+            {"album-1": _album_native()}, tracks_by_album={"album-1": []}
+        ),
+    )
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["album-1"]},
+    )
+
+    assert payload["valid"] is False
+    assert payload["play"] is False
+    assert payload["status"] == "album_empty"
+    assert payload["actual"] == 0
+    assert _queued_item_ids(queue_client) == []
+
+
+def test_play_tool_second_album_failure_never_resets_first_album(
+    tmp_path, monkeypatch
+) -> None:
+    # T1.l: album 2 lookup fails -> album_lookup_failed, zero queue calls,
+    # reset_album NEVER called (album 1 progress survives).
+    album_a_tracks = [_track_row("a-track-1", "A1", track=1)]
+    queue_client = FakeQueueClient()
+    hass, runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=(
+            {"Id": "album-1", "Name": "Weathered", "Type": "MusicAlbum"},
+            {"Id": "album-2", "Name": "Other", "Type": "MusicAlbum"},
+        ),
+        queue_client=queue_client,
+        item_client=FailingAlbumTracksClient(
+            {
+                "album-1": _album_native(),
+                "album-2": _album_native("album-2", "Other", "Various"),
+            },
+            tracks_by_album={"album-1": album_a_tracks},
+            fail_album_ids=frozenset({"album-2"}),
+        ),
+    )
+    run(runtime.album_tracking_store.mark_complete("USER-1", "album-1", "a-track-1"))
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["album-1", "album-2"]},
+    )
+
+    assert payload["valid"] is False
+    assert payload["status"] == "album_lookup_failed"
+    assert payload["actual"] == 0
+    assert _queued_item_ids(queue_client) == []
+    assert (
+        runtime.album_tracking_store.completed_ids("USER-1", "album-1")
+        == frozenset({"a-track-1"})
+    )
+
+
+def _artist_native(
+    artist_id: str = "artist-1",
+    name: str = "Creed",
+) -> dict[str, Any]:
+    return {
+        "Id": artist_id,
+        "Name": name,
+        "Type": "MusicArtist",
+    }
+
+
+class ArtistTracksItemClient(FakeItemClient):
+    """``FakeItemClient`` serving ``get_artist_tracks`` rows per artist id."""
+
+    def __init__(
+        self,
+        items: dict[str, dict[str, Any]],
+        *,
+        tracks_by_artist: dict[str, list[dict[str, Any]]],
+    ) -> None:
+        super().__init__(items)
+        self.tracks_by_artist = {
+            artist_id: [dict(row) for row in rows]
+            for artist_id, rows in tracks_by_artist.items()
+        }
+
+    async def async_get_items(self, user_id: str, **kwargs: Any) -> dict[str, Any]:
+        self.search_calls.append(dict(kwargs))
+        rows: list[dict[str, Any]] = []
+        for artist_id in str(kwargs.get("artist_ids", "")).split(","):
+            rows.extend(
+                dict(row)
+                for row in self.tracks_by_artist.get(artist_id.strip(), [])
+            )
+        return {"Items": rows}
+
+
+class FailingArtistTracksClient(ArtistTracksItemClient):
+    """Artist client whose track query always raises (transport failure)."""
+
+    async def async_get_items(self, user_id: str, **kwargs: Any) -> dict[str, Any]:
+        if "artist_ids" in kwargs:
+            raise ValueError("backend down")
+        return await super().async_get_items(user_id, **kwargs)
+
+
+def test_play_tool_expands_grouped_artist_with_merged_physical_ids(
+    tmp_path, monkeypatch
+) -> None:
+    # T1.g (C2 pin): two catalog records sharing one trusted MusicBrainz
+    # artist id merge into one logical record; expansion queries every
+    # physical id comma-joined (voice parity), starting from any id.
+    mbid = "mbid-creed"
+    artist_a = {
+        "Id": "artist-a",
+        "Name": "Creed",
+        "Type": "MusicArtist",
+        "ProviderIds": {"MusicBrainzArtist": mbid},
+    }
+    artist_b = {
+        "Id": "artist-b",
+        "Name": "Creed",
+        "Type": "MusicArtist",
+        "ProviderIds": {"MusicBrainzArtist": mbid},
+    }
+    tracks = [
+        _track_row("a-track-1", "A1", album_id="album-1", track=1),
+        _track_row(
+            "b-track-1", "B1", album_id="album-2", album="Zephyr", track=1
+        ),
+    ]
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=(artist_a, artist_b),
+        queue_client=queue_client,
+        item_client=ArtistTracksItemClient(
+            {"artist-a": artist_a, "artist-b": artist_b},
+            tracks_by_artist={"artist-a": [tracks[0]], "artist-b": [tracks[1]]},
+        ),
+    )
+    spy_prepare(monkeypatch)
+    played = spy_play(monkeypatch)
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["artist-b"]},
+    )
+
+    assert payload["valid"] is True
+    assert payload["actual"] == 2
+    assert _queued_item_ids(queue_client) == ["a-track-1", "b-track-1"]
+    artist_calls = _service_calls(hass, "get_artist_tracks")
+    assert artist_calls
+    assert artist_calls[0]["data"]["artist_id"] == "artist-a,artist-b"
+    assert played[0]["id"] == "a-track-1"
+
+
+def test_play_tool_expands_ungrouped_artist_by_native_id(
+    tmp_path, monkeypatch
+) -> None:
+    # T1.g: a single (ungrouped) artist record queries its own native id.
+    artist = _artist_native("artist-x", "Solitude")
+    tracks = [_track_row("x-track-1", "X1", album_id="album-x", album="Zephyr")]
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=(artist,),
+        queue_client=queue_client,
+        item_client=ArtistTracksItemClient(
+            {"artist-x": artist}, tracks_by_artist={"artist-x": tracks}
+        ),
+    )
+    spy_prepare(monkeypatch)
+    spy_play(monkeypatch)
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["artist-x"]},
+    )
+
+    assert payload["valid"] is True
+    assert payload["actual"] == 1
+    artist_calls = _service_calls(hass, "get_artist_tracks")
+    assert artist_calls
+    assert artist_calls[0]["data"]["artist_id"] == "artist-x"
+
+
+def test_play_tool_artist_plan_is_sorted_by_year_album_disc_track_name(
+    tmp_path, monkeypatch
+) -> None:
+    # T1.g: the client-side sort mirrors the voice path —
+    # (year, album, disc, track, name); rows deliberately out of order.
+    rows = [
+        _track_row("t-2002", "Later Year", year=2002, album="Zephyr", track=1),
+        _track_row(
+            "t-2001-b", "Second Track", year=2001, album="Weathered", track=2
+        ),
+        _track_row("t-1999", "Earliest Year", year=1999, album="Weathered", track=1),
+        _track_row("t-2001-a", "Alpha", year=2001, album="Weathered", track=1),
+        _track_row("t-2001-c", "Bravo", year=2001, album="Weathered", track=1),
+    ]
+    artist = _artist_native("artist-x", "Creed")
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=(artist,),
+        queue_client=queue_client,
+        item_client=ArtistTracksItemClient(
+            {"artist-x": artist}, tracks_by_artist={"artist-x": rows}
+        ),
+    )
+    spy_prepare(monkeypatch)
+    spy_play(monkeypatch)
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["artist-x"]},
+    )
+
+    assert payload["valid"] is True
+    assert payload["actual"] == 5
+    assert [item["id"] for item in payload["items"]] == [
+        "t-1999",
+        "t-2001-a",
+        "t-2001-c",
+        "t-2001-b",
+        "t-2002",
+    ]
+
+
+def test_play_tool_artist_lookup_failure_is_pinned_and_never_touches_queue(
+    tmp_path, monkeypatch
+) -> None:
+    # T1.e parity for artists: transport failure -> artist_lookup_failed,
+    # actual=0, zero queue calls.
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=(_artist_native(),),
+        queue_client=queue_client,
+        item_client=FailingArtistTracksClient(
+            {"artist-1": _artist_native()},
+            tracks_by_artist={"artist-1": [_track_row("track-1", "T1")]},
+        ),
+    )
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["artist-1"]},
+    )
+
+    assert payload["valid"] is False
+    assert payload["play"] is False
+    assert payload["status"] == "artist_lookup_failed"
+    assert payload["actual"] == 0
+    assert _queued_item_ids(queue_client) == []
+
+
+def test_play_tool_empty_artist_is_pinned_and_never_touches_queue(
+    tmp_path, monkeypatch
+) -> None:
+    # T1.g: 200 with no items -> artist_empty, actual=0, zero queue calls.
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=(_artist_native(),),
+        queue_client=queue_client,
+        item_client=ArtistTracksItemClient(
+            {"artist-1": _artist_native()}, tracks_by_artist={"artist-1": []}
+        ),
+    )
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["artist-1"]},
+    )
+
+    assert payload["valid"] is False
+    assert payload["play"] is False
+    assert payload["status"] == "artist_empty"
+    assert payload["actual"] == 0
+    assert _queued_item_ids(queue_client) == []
+
+
+def test_play_tool_musicplaylist_container_is_rejected(
+    tmp_path, monkeypatch
+) -> None:
+    # T1.h (D4): MusicPlaylist is a container the AI path does not expand.
+    queue_client = FakeQueueClient()
+    playlist = {"Id": "playlist-1", "Name": "Chill", "Type": "MusicPlaylist"}
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=(playlist,),
+        queue_client=queue_client,
+        item_client=FakeItemClient({"playlist-1": playlist}),
+    )
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["playlist-1"]},
+    )
+
+    assert payload["valid"] is False
+    assert payload["play"] is False
+    assert payload["status"] == "unsupported_container"
+    assert payload["actual"] == 0
+    assert _queued_item_ids(queue_client) == []
+
+
+def test_play_tool_playlist_container_is_rejected(
+    tmp_path, monkeypatch
+) -> None:
+    # T1.h (D4): a plain Playlist container is likewise rejected.
+    queue_client = FakeQueueClient()
+    playlist = {"Id": "playlist-2", "Name": "Road Trip", "Type": "Playlist"}
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=(playlist,),
+        queue_client=queue_client,
+        item_client=FakeItemClient({"playlist-2": playlist}),
+    )
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["playlist-2"]},
+    )
+
+    assert payload["valid"] is False
+    assert payload["status"] == "unsupported_container"
+    assert payload["actual"] == 0
+    assert _queued_item_ids(queue_client) == []
+
+
+def test_play_tool_boxset_container_is_rejected(tmp_path, monkeypatch) -> None:
+    # T1.h (D4): BoxSet is a container the AI path does not expand.
+    queue_client = FakeQueueClient()
+    boxset = {"Id": "boxset-1", "Name": "Collection", "Type": "BoxSet"}
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=(boxset,),
+        queue_client=queue_client,
+        item_client=FakeItemClient({"boxset-1": boxset}),
+    )
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["boxset-1"]},
+    )
+
+    assert payload["valid"] is False
+    assert payload["status"] == "unsupported_container"
+    assert payload["actual"] == 0
+    assert _queued_item_ids(queue_client) == []
+
+
+def test_play_tool_container_type_case_variant_is_rejected(
+    tmp_path, monkeypatch
+) -> None:
+    # T1.h (D4): Type comparison is case-normalized (:203 precedent); a
+    # lowercase container type is still rejected.
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=({"Id": "playlist-1", "Name": "Chill", "Type": "musicplaylist"},),
+        queue_client=queue_client,
+        item_client=FakeItemClient(
+            {"playlist-1": {"Id": "playlist-1", "Name": "Chill", "Type": "musicplaylist"}}
+        ),
+    )
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["playlist-1"]},
+    )
+
+    assert payload["valid"] is False
+    assert payload["status"] == "unsupported_container"
+    assert payload["actual"] == 0
+    assert _queued_item_ids(queue_client) == []
+
+
+def test_play_tool_empty_id_native_is_rejected(tmp_path, monkeypatch) -> None:
+    # T1.h (D4): malformed natives (empty Id) get the pinned status too.
+    queue_client = FakeQueueClient()
+    hass, _runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=({"Id": "item-1", "Name": "Movie", "Type": "Movie"},),
+        queue_client=queue_client,
+        item_client=FakeItemClient(
+            {"item-1": {"Id": "", "Name": "Movie", "Type": "Movie"}}
+        ),
+    )
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["item-1"]},
+    )
+
+    assert payload["valid"] is False
+    assert payload["status"] == "unsupported_container"
+    assert payload["actual"] == 0
+    assert _queued_item_ids(queue_client) == []
+
+
+def test_play_tool_reset_failure_never_fails_the_call(
+    tmp_path, monkeypatch
+) -> None:
+    # T1.i (C1): reset is best-effort — a store failure must not fail an
+    # otherwise valid play.
+    tracks = [
+        _track_row("track-1", "T1", track=1),
+        _track_row("track-2", "T2", track=2),
+    ]
+    queue_client = FakeQueueClient()
+    hass, runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=({"Id": "album-1", "Name": "Weathered", "Type": "MusicAlbum"},),
+        queue_client=queue_client,
+        item_client=AlbumTracksItemClient(
+            {"album-1": _album_native()}, tracks_by_album={"album-1": tracks}
+        ),
+    )
+    spy_prepare(monkeypatch)
+    spy_play(monkeypatch)
+
+    async def broken_reset(user_id: str, album_id: str) -> None:
+        raise ValueError("store down")
+
+    monkeypatch.setattr(runtime.album_tracking_store, "reset_album", broken_reset)
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["album-1"]},
+    )
+
+    assert payload["valid"] is True
+    assert _queued_item_ids(queue_client) == ["track-1", "track-2"]
+
+
+def test_play_tool_without_user_id_skips_album_reset(
+    tmp_path, monkeypatch
+) -> None:
+    # T1.i (C1, voice parity): reset is guarded on runtime.user_id.
+    tracks = [_track_row("track-1", "T1", track=1)]
+    queue_client = FakeQueueClient()
+    hass, runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=({"Id": "album-1", "Name": "Weathered", "Type": "MusicAlbum"},),
+        queue_client=queue_client,
+        item_client=AlbumTracksItemClient(
+            {"album-1": _album_native()}, tracks_by_album={"album-1": tracks}
+        ),
+    )
+    run(runtime.album_tracking_store.mark_complete("USER-1", "album-1", "track-1"))
+    monkeypatch.setattr(runtime, "user_id", "")
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["album-1"], "mode": "queue"},
+    )
+
+    assert payload["valid"] is True
+    assert (
+        runtime.album_tracking_store.completed_ids("USER-1", "album-1")
+        == frozenset({"track-1"})
+    )
+
+
+def test_play_tool_resets_every_expanded_album_after_full_plan(
+    tmp_path, monkeypatch
+) -> None:
+    # T1.i (C1): reset fires per collected album id, only after the whole
+    # plan is valid — both albums cleared here.
+    album_a_tracks = [_track_row("a-track-1", "A1", track=1)]
+    album_b_tracks = [
+        _track_row("b-track-1", "B1", album_id="album-2", album="Other", track=1)
+    ]
+    queue_client = FakeQueueClient()
+    hass, runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=(
+            {"Id": "album-1", "Name": "Weathered", "Type": "MusicAlbum"},
+            {"Id": "album-2", "Name": "Other", "Type": "MusicAlbum"},
+        ),
+        queue_client=queue_client,
+        item_client=AlbumTracksItemClient(
+            {
+                "album-1": _album_native(),
+                "album-2": _album_native("album-2", "Other", "Various"),
+            },
+            tracks_by_album={"album-1": album_a_tracks, "album-2": album_b_tracks},
+        ),
+    )
+    run(runtime.album_tracking_store.mark_complete("USER-1", "album-1", "a-track-1"))
+    run(runtime.album_tracking_store.mark_complete("USER-1", "album-2", "b-track-1"))
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["album-1", "album-2"]},
+    )
+
+    assert payload["valid"] is True
+    assert payload["actual"] == 2
+    assert (
+        runtime.album_tracking_store.completed_ids("USER-1", "album-1")
+        == frozenset()
+    )
+    assert (
+        runtime.album_tracking_store.completed_ids("USER-1", "album-2")
+        == frozenset()
+    )
+
+
+def test_advancement_completes_album_queued_by_ai_tool(
+    tmp_path, monkeypatch
+) -> None:
+    # T1.j: tracks queued by the AI path feed the normal album-advancement
+    # flow — mark-then-detect (mirroring _async_process_completion) reports
+    # the album complete once every queued track has been marked.
+    tracks = [
+        _track_row("track-1", "T1", track=1),
+        _track_row("track-2", "T2", track=2),
+    ]
+    track_natives = {
+        "track-1": {
+            "Id": "track-1",
+            "Name": "T1",
+            "Type": "Audio",
+            "AlbumId": "album-1",
+        },
+        "track-2": {
+            "Id": "track-2",
+            "Name": "T2",
+            "Type": "Audio",
+            "AlbumId": "album-1",
+        },
+    }
+    queue_client = FakeQueueClient()
+    hass, runtime, _entry = setup_play_entry(
+        tmp_path,
+        monkeypatch,
+        items=({"Id": "album-1", "Name": "Weathered", "Type": "MusicAlbum"},),
+        queue_client=queue_client,
+        item_client=AlbumTracksItemClient(
+            {"album-1": _album_native(), **track_natives},
+            tracks_by_album={"album-1": tracks},
+        ),
+    )
+    # Seed prior progress: the AI expansion resets it (C1) before the
+    # queue is built, so advancement re-marks from scratch.
+    run(runtime.album_tracking_store.mark_complete("USER-1", "album-1", "track-1"))
+
+    payload = call_play(
+        hass,
+        api_tools(registered_api(hass))[JMA_PLAY_TOOL_NAME],
+        {"item_ids": ["album-1"], "mode": "queue"},
+    )
+
+    assert payload["status"] == "added"
+    assert _queued_item_ids(queue_client) == ["track-1", "track-2"]
+
+    run(_async_mark_album_completion(runtime, "track-1"))
+    first = run(
+        _async_handle_album_completion(
+            hass,
+            runtime,
+            player=BEDROOM_TV,
+            completed_item_id="track-1",
+            repeat_queue=False,
+        )
+    )
+    assert first is None
+
+    run(_async_mark_album_completion(runtime, "track-2"))
+    second = run(
+        _async_handle_album_completion(
+            hass,
+            runtime,
+            player=BEDROOM_TV,
+            completed_item_id="track-2",
+            repeat_queue=False,
+        )
+    )
+    assert second is not None
+    assert second["album_complete"] is True
+    assert second["album_id"] == "album-1"
+    assert second["total_tracks"] == 2

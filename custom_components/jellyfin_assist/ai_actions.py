@@ -24,6 +24,7 @@ identity is referenced.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -38,14 +39,19 @@ from .const import (
     ATTR_MEDIA_PLAYER,
     ATTR_MEDIA_PLAYER_NAME,
     DOMAIN,
+    SERVICE_GET_ARTIST_TRACKS,
     SERVICE_RESOLVE_MEDIA_PLAYER,
     SERVICE_SEARCH_SEASON,
     SERVICE_SEARCH_SERIES,
 )
 from .item_lookup import async_get_native_item
 from .orchestration import (
+    AlbumLookupError,
+    _PLAYABLE_ITEM_TYPES,
     _action,
+    _artist_track_item,
     _async_execute_playback_plan,
+    _build_album_track_plan,
     _raw_items,
     _series_episode_item,
     async_restart_series,
@@ -67,6 +73,8 @@ from .series_selection import (
 )
 
 __all__ = ["async_jma_play", "async_jma_queue"]
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def _text(value: Any) -> str:
@@ -179,8 +187,8 @@ async def _expand_container_natives(
     hass: Any,
     runtime: JellyfinAssistRuntime,
     natives: Sequence[dict[str, Any]],
-) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
-    """Expand Series/Season containers into episode plans (D1, native mirror).
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None, list[str]]:
+    """Expand Series/Season/MusicAlbum/MusicArtist containers into plans.
 
     Leaf items pass through unchanged via ``normalize_jellyfin_item``. A
     Series container is expanded with the native voice-path semantics
@@ -188,21 +196,40 @@ async def _expand_container_natives(
     cap, specials excluded, no watched-state filtering); a Season container
     is expanded strictly to its own season (``select_explicit_season_episodes``;
     the season number is the native ``IndexNumber``, the parent series the
-    native ``SeriesId``).
+    native ``SeriesId``); a MusicAlbum container is expanded into its ordered
+    track plan via the shared ``_build_album_track_plan`` (D1); a MusicArtist
+    container mirrors the voice-path artist treatment (D3): every physical
+    id of the (possibly merged) catalog record, comma-joined, sorted by
+    (year, album, disc, track, name).
 
     Expansion is all-or-nothing like the D7 validation stages: the first
     container that cannot be expanded fails the whole call, and the queue
-    is never touched.
+    is never touched. A native that is a container this function does not
+    expand (or a malformed native without an Id) fails the call with
+    ``unsupported_container`` (D4).
 
-    Returns ``(playback_plan, None)`` on success, or ``([], failure)`` where
-    ``failure`` carries ``status`` and ``error`` for the payload builder.
+    Returns ``(playback_plan, None, expanded_album_ids)`` on success, or
+    ``([], failure, [])`` where ``failure`` carries ``status`` and ``error``
+    for the payload builder. ``expanded_album_ids`` lists the MusicAlbum ids
+    expanded, in input order, so the caller can reset their album progress
+    (C1/D5) once the whole plan is known to be valid.
     """
 
     plan: list[dict[str, Any]] = []
+    expanded_album_ids: list[str] = []
     for native in natives:
         item_type = _text(native.get("Type")).lower()
         container_id = _text(native.get("Id"))
         container_name = _text(native.get("Name"))
+        if not container_id:
+            # D4: malformed natives never reach the queue.
+            return [], {
+                "status": "unsupported_container",
+                "error": (
+                    "One of the selected items has no Jellyfin ID and "
+                    "cannot be expanded."
+                ),
+            }, []
         if item_type == "series":
             try:
                 response = await _action(
@@ -217,7 +244,7 @@ async def _expand_container_natives(
                         f"The episode list for {container_name or container_id} "
                         "could not be retrieved from Jellyfin."
                     ),
-                }
+                }, []
             rows = select_generic_series_episodes(_raw_items(response))
             if not rows:
                 return [], {
@@ -226,7 +253,7 @@ async def _expand_container_natives(
                         f"{container_name or container_id} has no playable "
                         "episodes in Jellyfin."
                     ),
-                }
+                }, []
             plan.extend(
                 _series_episode_item(
                     raw,
@@ -251,7 +278,7 @@ async def _expand_container_natives(
                         f"{container_name or container_id} does not expose its "
                         "parent series or season number."
                     ),
-                }
+                }, []
             try:
                 response = await _action(
                     hass,
@@ -268,7 +295,7 @@ async def _expand_container_natives(
                         f"Season {season} of {container_name or container_id} "
                         "could not be retrieved from Jellyfin."
                     ),
-                }
+                }, []
             rows = select_explicit_season_episodes(_raw_items(response), season)
             if not rows:
                 return [], {
@@ -277,7 +304,7 @@ async def _expand_container_natives(
                         f"Season {season} of {container_name or container_id} "
                         "has no episodes in Jellyfin."
                     ),
-                }
+                }, []
             plan.extend(
                 _series_episode_item(
                     raw,
@@ -287,9 +314,125 @@ async def _expand_container_natives(
                 )
                 for raw in rows
             )
+        elif item_type == "musicalbum":
+            album_artist = _text(native.get("AlbumArtist"))
+            if not album_artist:
+                artists = native.get("Artists")
+                if (
+                    isinstance(artists, Sequence)
+                    and not isinstance(artists, (str, bytes))
+                    and artists
+                ):
+                    album_artist = _text(artists[0])
+            try:
+                rows = await _build_album_track_plan(
+                    hass,
+                    runtime,
+                    album_id=container_id,
+                    album_name=container_name,
+                    album_artist_name=album_artist,
+                )
+            except AlbumLookupError:
+                return [], {
+                    "status": "album_lookup_failed",
+                    "error": (
+                        f"The track list for {container_name or container_id} "
+                        "could not be retrieved from Jellyfin."
+                    ),
+                }, []
+            except LookupError:
+                return [], {
+                    "status": "album_empty",
+                    "error": (
+                        f"{container_name or container_id} has no playable "
+                        "tracks in Jellyfin."
+                    ),
+                }, []
+            except Exception:  # noqa: BLE001 - backend failures are data (D5/D8).
+                return [], {
+                    "status": "album_lookup_failed",
+                    "error": (
+                        f"The track list for {container_name or container_id} "
+                        "could not be retrieved from Jellyfin."
+                    ),
+                }, []
+            expanded_album_ids.append(container_id)
+            plan.extend(rows)
+        elif item_type == "musicartist":
+            # D3/C2: voice-path artist semantics — every physical id of the
+            # (possibly merged) catalog record, comma-joined; the native Id
+            # is the fallback for ungrouped artists.
+            index = getattr(getattr(runtime, "catalog_manager", None), "index", None)
+            record = index.get(container_id) if index is not None else None
+            physical_ids = record.physical_item_ids if record is not None else ()
+            artist_id = (
+                ",".join(
+                    _text(value) for value in physical_ids if _text(value)
+                )
+                or container_id
+            )
+            try:
+                response = await _action(
+                    hass,
+                    runtime,
+                    SERVICE_GET_ARTIST_TRACKS,
+                    {"artist_id": artist_id},
+                )
+            except Exception:  # noqa: BLE001 - backend failures are data (D5).
+                response = {}
+            if int(response.get("status", 0) or 0) != 200:
+                return [], {
+                    "status": "artist_lookup_failed",
+                    "error": (
+                        f"The track list for {container_name or container_id} "
+                        "could not be retrieved from Jellyfin."
+                    ),
+                }, []
+            rows = _raw_items(response)
+            if not rows:
+                return [], {
+                    "status": "artist_empty",
+                    "error": (
+                        f"{container_name or container_id} has no playable "
+                        "tracks in Jellyfin."
+                    ),
+                }, []
+            # Voice parity: client-side sort by
+            # (year, album, disc, track, name).
+            rows.sort(
+                key=lambda raw: (
+                    int(raw.get("ProductionYear") or 9999),
+                    _text(raw.get("Album")).lower(),
+                    int(raw.get("ParentIndexNumber") or 1),
+                    int(raw.get("IndexNumber") or 0),
+                    _text(raw.get("Name")).lower(),
+                )
+            )
+            plan.extend(
+                _artist_track_item(raw, artist_name=container_name) for raw in rows
+            )
         else:
             plan.append(normalize_jellyfin_item(native))
-    return plan, None
+    # D4: narrow guard — any plan item whose Type is a container this
+    # expansion does not handle (or anything outside the playable set) is
+    # rejected; Type is compared case-normalized (:203 precedent).
+    playable_types = {value.lower() for value in _PLAYABLE_ITEM_TYPES}
+    for item in plan:
+        item_type = _text(item.get("type")).lower()
+        if item_type not in playable_types:
+            item_label = (
+                _text(item.get("name"))
+                or _text(item.get("id"))
+                or item_type
+                or "unknown"
+            )
+            return [], {
+                "status": "unsupported_container",
+                "error": (
+                    f"{item_label} is not playable and cannot be queued."
+                ),
+            }, []
+    return plan, None, expanded_album_ids
 
 
 async def _execute_plan(
@@ -406,8 +549,8 @@ async def _play_item_ids(
             error="No item IDs were provided.",
         )
 
-    playback_plan, expansion_failure = await _expand_container_natives(
-        hass, runtime, natives
+    playback_plan, expansion_failure, expanded_album_ids = (
+        await _expand_container_natives(hass, runtime, natives)
     )
     if expansion_failure is not None:
         return build_play_payload(
@@ -420,6 +563,21 @@ async def _play_item_ids(
             media_player_name=media_player_name,
             error=expansion_failure["error"],
         )
+    # C1/D5: reset album tracking for the expanded albums once the whole plan
+    # is known valid, before execution -- both play and queue modes, never
+    # inside the per-album expansion loop. Best-effort per album; a store
+    # failure (incl. ValueError on empty ids) must never fail the call.
+    album_store = runtime.album_tracking_store
+    if expanded_album_ids and album_store is not None and runtime.user_id:
+        for album_id in expanded_album_ids:
+            try:
+                await album_store.reset_album(runtime.user_id, album_id)
+            except Exception:  # noqa: BLE001 - reset is best-effort (C1).
+                _LOGGER.debug(
+                    "Album tracking: reset_album failed for %s; continuing",
+                    album_id,
+                    exc_info=True,
+                )
     return await _execute_plan(
         hass,
         runtime,
