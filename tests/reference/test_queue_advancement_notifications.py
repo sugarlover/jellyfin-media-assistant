@@ -38,3 +38,8 @@ def test_persistent_notifications_remain_failure_only() -> None:
     assert "Queue Complete" not in text
     assert "NEXT ITEM PLAYING" not in text
     assert "Completion Detection - REJECTED" not in text
+    # The "Album complete" notification was a debug leftover and was
+    # removed; album completion must not create a persistent notification.
+    # Checked as the quoted payload title because the phrase also appears
+    # in debug log messages.
+    assert '"title": "Album complete"' not in text

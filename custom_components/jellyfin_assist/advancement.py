@@ -471,8 +471,8 @@ async def _async_handle_album_completion(
     album is fully complete, or ``None`` when the completed item does not
     belong to a tracked album or the album is not yet finished.  Under
     ``repeat_queue`` it resets the album tracking so the wrapped second pass
-    re-marks completions (the stop + notification side effects live in
-    ``_async_process_completion`` after ``async_next`` and are gated on its
+    re-marks completions (the stop side effect lives in
+    ``_async_process_completion`` after ``async_next`` and is gated on its
     outcome.)
     """
     store = getattr(runtime, "album_tracking_store", None)
@@ -562,7 +562,7 @@ async def _async_handle_album_completion(
                 exc_info=True,
             )
         result["repeated"] = True
-    # else: no repeat — the stop + notification side effects are fired by
+    # else: no repeat — the stop side effect is fired by
     # ``_async_process_completion`` after ``async_next`` and gated on its
     # genuine-exhaustion outcome (D1/D4).
 
@@ -842,8 +842,8 @@ async def _async_process_completion(
     # Album completion check: the detector marks nothing and calls no
     # service; it only reports whether the album is complete (and, under
     # ``repeat_queue``, resets tracking so the wrapped second pass re-marks
-    # completions).  The stop + notification side effects are fired below,
-    # after ``async_next``, gated on its genuine-exhaustion outcome (D1).
+    # completions).  The stop side effect is fired below, after
+    # ``async_next``, gated on its genuine-exhaustion outcome (D1).
     repeat_queue = bool(queue_body.get("repeat_queue", False))
 
     # Q6: repeat-queue wrap-around resets playlist tracking so the second
@@ -929,9 +929,10 @@ async def _async_process_completion(
             and not bool(next_body.get("repeat_item", False))
         ):
             # D1: the album is complete and the queue is genuinely exhausted
-            # — stop the player and notify.  ``_async_mark_album_completion``
-            # already marked the finished track; the album sticky progress is
-            # preserved (D6).
+            # — stop the player.  No persistent notification: the "Album
+            # complete" notification was a debug leftover and was removed.
+            # ``_async_mark_album_completion`` already marked the finished
+            # track; the album sticky progress is preserved (D6).
             try:
                 await hass.services.async_call(
                     "media_player",
@@ -941,25 +942,11 @@ async def _async_process_completion(
                 )
             except Exception:
                 _LOGGER.exception("Album complete: stop failed for %s", player)
-            try:
-                await hass.services.async_call(
-                    "persistent_notification",
-                    "create",
-                    {
-                        "title": "Album complete",
-                        "message": (
-                            f"Album complete\n\n"
-                            f"Album: {album_result.get('album_name', 'Album')}\n"
-                            f"Completed: {previous_title}\n"
-                            f"Player: {player_name} {player}"
-                        ),
-                    },
-                    blocking=False,
-                )
-            except Exception:
-                _LOGGER.exception(
-                    "Album complete: notification failed for %s", player
-                )
+            _LOGGER.debug(
+                "Album complete: album %s finished on %s; queue exhausted",
+                album_result.get("album_name", "Album"),
+                player,
+            )
             runtime.last_queue_advancement = {
                 "player": player,
                 "status": "album_complete",

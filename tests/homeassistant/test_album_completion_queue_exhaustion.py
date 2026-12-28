@@ -13,7 +13,9 @@ prove the two defects exist before the D1-D6 fix:
     stopped instead of replayed               -- defect 1.
 - The album-complete side effects use the unsupported HA service names
   ``media_player.announce`` / ``media_player.stop`` instead of
-  ``persistent_notification.create`` and ``media_player.media_stop`` -- D5.
+  ``media_player.media_stop`` -- D5.  (The "Album complete" persistent
+  notification was a debug leftover and has since been removed: album
+  completion fires NO persistent notification.)
 
 GREEN matrix (G1-G8) — written after the D1-D6 fix; must all PASS:
 
@@ -21,13 +23,13 @@ GREEN matrix (G1-G8) — written after the D1-D6 fix; must all PASS:
   next item plays, album marked complete, no stop/notify, album ids not reset.
 - G2 (a): inserted song, complete album, items behind → same explicit negatives.
 - G3 (b): single-track album, that track is the final queue item → genuine
-  exhaustion: ``media_stop`` exactly once, ``persistent_notification.create``
-  with title "Album complete" exactly once, ``status=="album_complete"``,
-  store bookkeeping intact.
+  exhaustion: ``media_stop`` exactly once, NO persistent notification,
+  ``status=="album_complete"``, store bookkeeping intact.
 - G4 (c): ``repeat_item=True`` at final position, album complete → finished
   item replays; ``upcoming_count`` unchanged; NO stop/notify; no reset.
-- G5 (e): genuine exhaustion, album complete, no repeats → stop + notify
-  exactly once total, ``status=="album_complete"``, full bookkeeping per R4.
+- G5 (e): genuine exhaustion, album complete, no repeats → stop exactly
+  once, NO persistent notification, ``status=="album_complete"``, full
+  bookkeeping per R4.
 - G6 (e): genuine exhaustion, album NOT complete → existing
   ``status=="queue_complete"`` fires; no stop, no "Album complete" notify.
 - G7 (f): ``repeat_queue=True``, complete album, final position → store wraps,
@@ -375,8 +377,9 @@ class TestR3RepeatItemFinalPosition:
 class TestR4GenuineExhaustion:
     """R4: a complete album finishing at a genuine queue exhaustion (no
     repeats) must let the store do its bookkeeping AND fire the supported
-    actions -- ``persistent_notification.create`` + ``media_player.media_stop``
-    -- and must NOT use the invalid ``media_player.announce`` /
+    stop -- ``media_player.media_stop`` -- and must NOT create a persistent
+    notification (the "Album complete" notification was a debug leftover,
+    removed) nor use the invalid ``media_player.announce`` /
     ``media_player.stop`` names.
 
     Today the early return bypasses the store (``current``/``current_index``
@@ -426,14 +429,12 @@ class TestR4GenuineExhaustion:
             f"upcoming_count expected 0; got {payload['upcoming_count']!r}"
         )
 
-        # D5 supported actions.
+        # Album completion must NOT create a persistent notification (the
+        # "Album complete" debug leftover was removed).
         notify_calls = _service_calls(hass, "persistent_notification", "create")
-        assert len(notify_calls) >= 1, (
-            "persistent_notification.create was not called for album completion"
-        )
-        assert notify_calls[0]["data"].get("title") == "Album complete", (
-            f"persistent notification title should be 'Album complete'; "
-            f"got {notify_calls[0]['data']!r}"
+        assert notify_calls == [], (
+            "album completion created a persistent notification; it was "
+            f"removed as a debug leftover; got {notify_calls!r}"
         )
         stop_calls = _service_calls(hass, "media_player", "media_stop")
         assert len(stop_calls) >= 1, (
@@ -443,8 +444,8 @@ class TestR4GenuineExhaustion:
         # The invalid legacy service names must NOT be used.
         announce_calls = _service_calls(hass, "media_player", "announce")
         assert announce_calls == [], (
-            "media_player.announce (invalid) was called; "
-            "use persistent_notification.create instead"
+            "media_player.announce (invalid) was called; album completion "
+            "fires no notification and no announce"
         )
         legacy_stop_calls = _service_calls(hass, "media_player", "stop")
         assert legacy_stop_calls == [], (
@@ -559,11 +560,10 @@ class TestG2InsertedTwoBehind:
 class TestG3SingleTrackFinal:
     """G3: a single-track album where that track is the final queue item
     (the only item) must fire genuine exhaustion: ``media_stop`` exactly
-    once, ``persistent_notification.create`` with title "Album complete"
-    exactly once, ``status==\"album_complete\"``, store bookkeeping intact,
-    and album ids NOT reset (D6)."""
+    once, NO persistent notification, ``status=="album_complete"``, store
+    bookkeeping intact, and album ids NOT reset (D6)."""
 
-    def test_exhaustion_stop_notify_status_bookkeeping(self) -> None:
+    def test_exhaustion_stop_no_notify_status_bookkeeping(self) -> None:
         completed_pre = set()  # single-track album; t1 is the only/last track
         store = _FakeAlbumStore(completed=completed_pre)
         store_client = _SpyQueueStore(_MemoryBackend(), storage_key="jma_queue")
@@ -596,14 +596,16 @@ class TestG3SingleTrackFinal:
         assert payload["completed_count"] == 1
         assert payload["upcoming_count"] == 0
 
-        # D5: exactly one stop, exactly one notification.
+        # Exactly one stop; NO persistent notification.
         stop_calls = _service_calls(hass, "media_player", "media_stop")
         assert len(stop_calls) == 1
         assert stop_calls[0]["data"]["entity_id"] == PLAYER
 
         notify_calls = _service_calls(hass, "persistent_notification", "create")
-        assert len(notify_calls) == 1
-        assert notify_calls[0]["data"]["title"] == "Album complete"
+        assert notify_calls == [], (
+            "album completion created a persistent notification; it was "
+            f"removed as a debug leftover; got {notify_calls!r}"
+        )
 
         # Invalid legacy names must NOT be used.
         assert _service_calls(hass, "media_player", "stop") == []
@@ -674,11 +676,11 @@ class TestG4RepeatItemReplays:
 
 class TestG5TrueExhaustionCompleteAlbum:
     """G5: genuine exhaustion with a complete album and no repeats must fire
-    ``media_stop`` + ``persistent_notification.create`` exactly once total,
+    ``media_stop`` exactly once and NO persistent notification,
     ``status=="album_complete"``, full bookkeeping per R4, and album ids NOT
     reset (D6)."""
 
-    def test_exhaustion_complete_album_stop_notify_once(self) -> None:
+    def test_exhaustion_complete_album_stop_once_no_notify(self) -> None:
         completed_pre = {"t1"}  # t1 done earlier; t2 (final) is last
         store = _FakeAlbumStore(completed=completed_pre)
         store_client = _SpyQueueStore(_MemoryBackend(), storage_key="jma_queue")
@@ -711,12 +713,14 @@ class TestG5TrueExhaustionCompleteAlbum:
         assert payload["completed_count"] == 1  # t2 appended by async_next
         assert payload["upcoming_count"] == 0
 
-        # Exactly one stop, exactly one notification.
+        # Exactly one stop; NO persistent notification.
         stop_calls = _service_calls(hass, "media_player", "media_stop")
         assert len(stop_calls) == 1
         notify_calls = _service_calls(hass, "persistent_notification", "create")
-        assert len(notify_calls) == 1
-        assert notify_calls[0]["data"]["title"] == "Album complete"
+        assert notify_calls == [], (
+            "album completion created a persistent notification; it was "
+            f"removed as a debug leftover; got {notify_calls!r}"
+        )
 
         # Invalid legacy names must NOT be used.
         assert _service_calls(hass, "media_player", "stop") == []

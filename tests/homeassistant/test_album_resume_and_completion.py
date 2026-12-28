@@ -350,13 +350,13 @@ class TestResetOnPlay:
 # ---------------------------------------------------------------------------
 
 class TestAlbumCompleteNoRepeat:
-    """When the album is fully complete and repeat is off, announce 'Album complete' and stop."""
+    """When the album is fully complete and repeat is off, the completion handler stops the player (no persistent notification)."""
 
     def test_detector_returns_result_no_service_calls(self) -> None:
         # D1: the detector is side-effect free — it returns the album-complete
-        # result dict and calls NO service.  The stop + notification side
-        # effects now live in ``_async_process_completion`` after
-        # ``async_next`` (covered by the G-matrix).
+        # result dict and calls NO service.  The stop side effect now lives
+        # in ``_async_process_completion`` after ``async_next`` (covered by
+        # the G-matrix).
         store = _FakeAlbumStore(completed={"t1", "t2"})
         runtime = _make_runtime(album_tracking_store=store)
         runtime.client = AsyncMock()
@@ -392,7 +392,7 @@ class TestAlbumCompleteNoRepeat:
         assert result["total_tracks"] == 2
         assert result["repeat_queue"] is False
         assert "repeated" not in result
-        # D1: the detector fires no service (stop/notify moved to
+        # D1: the detector fires no service (stop moved to
         # _async_process_completion after async_next).
         assert hass.services.calls == []
 
@@ -461,9 +461,9 @@ class TestAlbumCompleteRepeat:
 
     def test_repeat_resets_album_tracking(self) -> None:
         # D1: under ``repeat_queue`` the detector keeps asserting
-        # ``reset_album`` + empty ids, and fires NO stop/notify service
-        # calls (the stop/notify live in ``_async_process_completion`` and
-        # are suppressed by the repeat gate).
+        # ``reset_album`` + empty ids, and fires NO stop service calls (the
+        # stop lives in ``_async_process_completion`` and is suppressed by
+        # the repeat gate).
         store = _FakeAlbumStore(completed={"t1", "t2"})
         runtime = _make_runtime(album_tracking_store=store)
         runtime.client = AsyncMock()
